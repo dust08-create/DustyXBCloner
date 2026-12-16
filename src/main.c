@@ -27,6 +27,11 @@ static inline uint16_t io_in16(uint16_t port) {
     __asm__ volatile("inw %1, %0" : "=a"(v) : "Nd"(port));
     return v;
 }
+static inline uint32_t io_in32(uint16_t port) {
+    uint32_t v;
+    __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(port));
+    return v;
+}
 static inline void io_out8(uint16_t port, uint8_t v) {
     __asm__ volatile("outb %0, %1" : : "a"(v), "Nd"(port));
 }
@@ -34,20 +39,51 @@ static inline void io_out16(uint16_t port, uint16_t v) {
     __asm__ volatile("outw %0, %1" : : "a"(v), "Nd"(port));
 }
 
-static void smc_write_reg(uint8_t reg, uint8_t val) {
-    for (uint32_t tries = 0; tries < 20u; tries++) {
-        for (uint32_t n = 0x20000u; n > 0u; n--) {
-            if ((io_in16(0xC000u) & 0x0800u) == 0u) break;
+static inline uint32_t irq_save_disable(void) {
+    uint32_t flags;
+    __asm__ volatile("pushfl\n\tpopl %0\n\tcli" : "=r"(flags) : : "memory");
+    return flags;
+}
+
+static inline void irq_restore(uint32_t flags) {
+    __asm__ volatile("pushl %0\n\tpopfl" : : "r"(flags) : "memory", "cc");
+}
+
+static void pm_stall_us(uint32_t us) {
+    uint32_t ticks = us * 3375u / 1000u + 1u;
+    uint32_t start = io_in32(0x8008u);
+    uint32_t guard = ticks * 4u + 64u;
+    while (guard-- > 0u) {
+        if (((io_in32(0x8008u) - start) & 0x00FFFFFFu) >= ticks) {
+            break;
         }
-        io_out16(0xC000u, 0xFFFFu);
+    }
+}
+
+/*
+ * Polled SMC write (SMBus 0x20): must run with interrupts disabled and control
+ * 0x0A (INTREN=0) so the host Xbox kernel's SMBus ISR/DPC is never triggered.
+ */
+static void smc_write_reg(uint8_t reg, uint8_t val) {
+    for (uint32_t tries = 0u; tries < 20u; tries++) {
+        uint32_t flags = irq_save_disable();
         io_out8(0xC004u, 0x20u);
         io_out8(0xC008u, reg);
-        io_out8(0xC006u, val);
-        io_out8(0xC002u, 0x1Au);
-        for (uint32_t n = 0x100000u; n > 0u; n--) {
-            if ((io_in8(0xC000u) & 0x36u) != 0u) break;
+        io_out16(0xC006u, val);
+        io_out16(0xC000u, io_in16(0xC000u)); /* clear active status bits */
+        io_out8(0xC002u, 0x0Au);              /* start polled byte write */
+        uint8_t st = 0u;
+        for (uint32_t n = 0u; n < 100000u; n++) {
+            st = io_in8(0xC000u);
+            if ((st & 0x36u) != 0u) {
+                break;
+            }
         }
-        if ((io_in8(0xC000u) & 0x24u) == 0u) break;
+        irq_restore(flags);
+        if ((st & 0x10u) != 0u) {
+            return;
+        }
+        pm_stall_us(2000u);
     }
 }
 
@@ -70,27 +106,34 @@ static bool dxb_display_init(void) {
     uint32_t h = 480u;
     uint32_t mode = 0u;
     ULONG res = 0u;
+    bool need_reset = false;
 
-    /* Query current host kernel display mode word (option 0x0D) */
-    if (dxb_kernel_thunks.AvSendTVEncoderOption((PVOID)NV2A_REGS_BASE, 0x0Du, 0u, &res) >= 0 && res != 0u) {
-        uint32_t hd = (*(volatile uint32_t *)(NV2A_REGS_BASE + 0x680820u)) & 0xFFFu;
-        uint32_t vd = (*(volatile uint32_t *)(NV2A_REGS_BASE + 0x680800u)) & 0xFFFu;
-        if (hd >= 319u && hd <= 1279u && vd >= 239u && vd <= 719u) {
-            w = hd + 1u;
-            h = vd + 1u;
-            mode = res;
+    /* Read active NV2A display dimensions before modifying mode state */
+    uint32_t raw_w = ((*(volatile uint32_t *)(NV2A_REGS_BASE + 0x680820u)) & 0xFFFu) + 1u;
+    uint32_t raw_h = ((*(volatile uint32_t *)(NV2A_REGS_BASE + 0x680800u)) & 0xFFFu) + 1u;
+
+    /* Query current host kernel display mode word (option 0x0D; AvSendTVEncoderOption returns void) */
+    dxb_kernel_thunks.AvSendTVEncoderOption((PVOID)NV2A_REGS_BASE, 0x0Du, 0u, &res);
+    if (res != 0u && raw_w >= 320u && raw_w <= 1920u && raw_h >= 200u && raw_h <= 1080u) {
+        w = raw_w;
+        h = raw_h;
+        mode = res;
+    } else {
+        /* Fallback: detect HDTV vs SDTV AV pack before choosing a full mode change */
+        ULONG av_pack = 0u;
+        bool is_hdtv = false;
+        if (dxb_kernel_thunks.HalReadSMBusValue != NULL &&
+            dxb_kernel_thunks.HalReadSMBusValue(0x20u, 0x04u, 0u, &av_pack) == STATUS_SUCCESS) {
+            is_hdtv = ((av_pack & 7u) == 1u);
         }
-    }
-    if (mode == 0u) {
-        /* Fallback: request full mode change to 640x480 progressive */
-        dxb_kernel_thunks.AvSendTVEncoderOption((PVOID)NV2A_REGS_BASE, 0x0Cu, 0u, &res);
         w = 640u;
         h = 480u;
-        mode = 0x88070701u;
+        mode = is_hdtv ? 0x88070701u : 0x04010101u;
+        need_reset = true;
     }
 
     uint32_t pitch = w * 4u;
-    uint32_t fb_bytes = pitch * h;
+    uint32_t fb_bytes = (pitch * h + 0xFFFu) & ~0xFFFu;
     uint32_t *fb_va = (uint32_t *)dxb_kernel_thunks.MmAllocateContiguousMemoryEx(
         fb_bytes, 0u, 0x03FFFFFFu, 0x1000u, PAGE_RW_WRITECOMBINE);
     if (fb_va == NULL) {
@@ -100,11 +143,13 @@ static bool dxb_display_init(void) {
     uint32_t fb_phys = dxb_kernel_thunks.MmGetPhysicalAddress(fb_va) & 0x07FFFFFFu;
     dxb_memset(fb_va, 0, fb_bytes);
 
-    /* Set A8R8G8B8 (0x1E) display mode and explicitly UNBLANK the TV encoder (option 9 = 0) */
-    if (dxb_kernel_thunks.AvSetDisplayMode(
-            (PVOID)NV2A_REGS_BASE, 0u, mode, 0x1Eu, pitch, (ULONG)(uintptr_t)fb_va) < 0) {
-        return false;
+    if (need_reset) {
+        dxb_kernel_thunks.AvSendTVEncoderOption((PVOID)NV2A_REGS_BASE, 0x0Cu, 0u, &res);
     }
+
+    /* Set A8R8G8B8 (0x1E) display mode with PHYSICAL framebuffer address and unblank */
+    dxb_kernel_thunks.AvSetDisplayMode(
+        (PVOID)NV2A_REGS_BASE, 0u, mode, 0x1Eu, pitch, fb_phys);
     *(volatile uint32_t *)NV2A_PCRTC_START_MMIO = fb_phys;
     dxb_kernel_thunks.AvSendTVEncoderOption((PVOID)NV2A_REGS_BASE, 9u, 0u, &res);
 
