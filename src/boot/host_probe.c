@@ -69,20 +69,18 @@ void dxb_host_probe(oxos_handoff_block_t *out) {
         }
     }
 
-    /* 4. Capture active NV2A framebuffer address */
+    /* 4. Capture active NV2A framebuffer physical address (mask upper NV2A flags) */
     {
-        uint32_t fb_phys = 0;
-        if (dxb_kernel_thunks.AvGetSavedDataAddress != NULL) {
+        uint32_t fb_phys = 0u;
+        volatile const uint32_t *pcrtc = (volatile const uint32_t *)NV2A_PCRTC_START_MMIO;
+        fb_phys = (*pcrtc) & 0x07FFFFFFu;
+        if (fb_phys == 0u && dxb_kernel_thunks.AvGetSavedDataAddress != NULL) {
             void *p = dxb_kernel_thunks.AvGetSavedDataAddress();
             if (p != NULL) {
-                fb_phys = ((uint32_t)(uintptr_t)p) & 0x0FFFFFFFu;
+                fb_phys = ((uint32_t)(uintptr_t)p) & 0x07FFFFFFu;
             }
         }
-        if (fb_phys == 0) {
-            volatile const uint32_t *pcrtc = (volatile const uint32_t *)NV2A_PCRTC_START_MMIO;
-            fb_phys = (*pcrtc) & 0x0FFFFFFFu;
-        }
-        if (fb_phys != 0 && fb_phys < out->ram_total_bytes) {
+        if (fb_phys != 0u && fb_phys < out->ram_total_bytes) {
             out->fb_phys_addr = fb_phys;
             out->fb_width     = 640u;
             out->fb_height    = 480u;

@@ -3,6 +3,11 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -87,5 +92,61 @@ func TestBuildXBEWithKernelSection(t *testing.T) {
 	}
 	if nSec := binary.LittleEndian.Uint32(xbe[0x11C:]); nSec != 2 {
 		t.Fatalf("expected 2 sections, got %d", nSec)
+	}
+}
+
+func TestKernelThunkOrdinals(t *testing.T) {
+	entryPath := filepath.Join("..", "..", "src", "boot", "entry.S")
+	raw, err := os.ReadFile(entryPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", entryPath, err)
+	}
+
+	idx := strings.Index(string(raw), "dxb_kernel_thunks:")
+	if idx < 0 {
+		t.Fatalf("dxb_kernel_thunks label not found in entry.S")
+	}
+	tableText := string(raw)[idx:]
+
+	re := regexp.MustCompile(`\.long\s+0x([0-9A-Fa-f]+)`)
+	matches := re.FindAllStringSubmatch(tableText, -1)
+
+	wantOrdinals := []uint32{
+		1,   // AvGetSavedDataAddress
+		45,  // HalReadSMBusValue
+		49,  // HalReturnToFirmware
+		151, // KeStallExecutionProcessor
+		166, // MmAllocateContiguousMemoryEx
+		171, // MmFreeContiguousMemory
+		173, // MmGetPhysicalAddress
+		177, // MmMapIoSpace
+		181, // MmQueryStatistics
+		187, // NtClose
+		196, // NtDeviceIoControlFile
+		202, // NtOpenFile
+		219, // NtReadFile
+		324, // XboxKrnlVersion
+		326, // XeImageFileName
+	}
+
+	if len(matches) != len(wantOrdinals)+1 {
+		t.Fatalf("expected %d thunk entries + 1 terminator, got %d", len(wantOrdinals), len(matches))
+	}
+
+	for i, wantOrd := range wantOrdinals {
+		v, err := strconv.ParseUint(matches[i][1], 16, 32)
+		if err != nil {
+			t.Fatalf("parse thunk %d: %v", i, err)
+		}
+		wantVal := uint64(0x80000000 | wantOrd)
+		if v != wantVal {
+			t.Errorf("thunk[%d] = 0x%08x (ordinal %d), want 0x%08x (ordinal %d)",
+				i, v, v&0x7FFFFFFF, wantVal, wantOrd)
+		}
+	}
+
+	term, err := strconv.ParseUint(matches[len(wantOrdinals)][1], 16, 32)
+	if err != nil || term != 0 {
+		t.Fatalf("expected 0x00000000 terminator, got 0x%08x (err=%v)", term, err)
 	}
 }
