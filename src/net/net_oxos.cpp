@@ -318,8 +318,14 @@ bool dxb_net_init(const dxb_http_context_t *http_ctx) {
     cfg.TcpSendSize         = TCP_TX_BUF_SIZE;
     cfg.TcpIdleMs           = 30000u;
 
-    /* Quiesce any active host/dashboard NIC DMA cleanly before programming rings */
-    oxos::network::ResetCard();
+    /* Ensure NVNet PCI BAR0 & memory decode are active before quiescing host NIC DMA */
+    uint32_t pci_ids = oxos::network::ReadCardPci(0x00u);
+    if (pci_ids != 0xFFFFFFFFu && pci_ids != 0u) {
+        oxos::network::WriteCardPci(0x10u, NIC_REGISTERS);
+        oxos::network::WriteCardPci(0x14u, 0xE001u);
+        oxos::network::WriteCardPci(0x04u, oxos::network::ReadCardPci(0x04u) | 7u);
+        oxos::network::ResetCard();
+    }
 
     g_net_started = oxos::network::StartNetwork(cfg);
     g_last_state  = oxos::network::NetworkState();

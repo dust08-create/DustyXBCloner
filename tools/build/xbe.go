@@ -133,6 +133,28 @@ func BuildXBE(cfg XBEConfig) ([]byte, error) {
 	}
 
 	sizeOfImage := alignUp32(maxVA-xbeBaseAddress, xbePageSize)
+
+	entryValid := false
+	thunkValid := false
+	for i, s := range cfg.Sections {
+		secEnd := s.VirtualAddr + virtSizes[i]
+		if cfg.EntryPoint >= s.VirtualAddr && cfg.EntryPoint < s.VirtualAddr+rawSizes[i] &&
+			(s.Flags&(xbeSecPreload|xbeSecExecutable)) == (xbeSecPreload|xbeSecExecutable) {
+			entryValid = true
+		}
+		if cfg.KernelThunkAddr >= s.VirtualAddr && cfg.KernelThunkAddr+4 <= s.VirtualAddr+rawSizes[i] &&
+			(s.Flags&(xbeSecPreload|xbeSecWritable)) == (xbeSecPreload|xbeSecWritable) &&
+			cfg.KernelThunkAddr < secEnd {
+			thunkValid = true
+		}
+	}
+	if !entryValid {
+		return nil, fmt.Errorf("xbe: entry point 0x%08x not in an executable preloaded section", cfg.EntryPoint)
+	}
+	if !thunkValid {
+		return nil, fmt.Errorf("xbe: kernel thunk table 0x%08x not in a writable preloaded section", cfg.KernelThunkAddr)
+	}
+
 	out := make([]byte, curRaw)
 
 	// 1. Image Header (0x000..0x177) — matches hardware-proven standalone XBE layout
@@ -145,7 +167,7 @@ func BuildXBE(cfg XBEConfig) ([]byte, error) {
 	binary.LittleEndian.PutUint32(out[0x118:], xbeBaseAddress+certOff)
 	binary.LittleEndian.PutUint32(out[0x11C:], nSecs)
 	binary.LittleEndian.PutUint32(out[0x120:], xbeBaseAddress+secTblOff)
-	binary.LittleEndian.PutUint32(out[0x124:], 0x00000001) // MountUtilityDrive (do not cap 128 MB)
+	binary.LittleEndian.PutUint32(out[0x124:], 0x00000000) // No utility-drive mount/format, no 64 MB cap
 	binary.LittleEndian.PutUint32(out[0x128:], cfg.EntryPoint^xbeXOREntryRetail)
 	binary.LittleEndian.PutUint32(out[0x12C:], 0)
 	binary.LittleEndian.PutUint32(out[0x130:], 0x00020000) // PEStackCommit (128 KiB)
@@ -247,53 +269,40 @@ func BuildXBEFromELF(elfPath string, extraSections []XBESectionSpec) ([]byte, er
 		return nil, fmt.Errorf("elf missing required symbol dxb_kernel_thunks")
 	}
 
-	var minVA, maxFileEnd, maxMemEnd uint32
-	first := true
+	var sections []XBESectionSpec
 	for _, p := range f.Progs {
 		if p.Type != elf.PT_LOAD || p.Memsz == 0 {
 			continue
 		}
 		va := uint32(p.Vaddr)
-		fend := va + uint32(p.Filesz)
-		mend := va + uint32(p.Memsz)
-		if first || va < minVA {
-			minVA = va
-			first = false
-		}
-		if fend > maxFileEnd {
-			maxFileEnd = fend
-		}
-		if mend > maxMemEnd {
-			maxMemEnd = mend
-		}
-	}
-	if first {
-		return nil, fmt.Errorf("elf has no PT_LOAD segments")
-	}
-	if minVA%xbePageSize != 0 {
-		return nil, fmt.Errorf("elf base VA 0x%08x is not page-aligned", minVA)
-	}
-
-	flat := make([]byte, maxFileEnd-minVA)
-	for _, p := range f.Progs {
-		if p.Type != elf.PT_LOAD || p.Filesz == 0 {
-			continue
+		if va%xbePageSize != 0 {
+			return nil, fmt.Errorf("elf PT_LOAD VA 0x%08x is not page-aligned", va)
 		}
 		seg := make([]byte, p.Filesz)
-		if _, err := p.ReadAt(seg, 0); err != nil {
-			return nil, fmt.Errorf("read PT_LOAD at 0x%x: %w", p.Vaddr, err)
+		if p.Filesz > 0 {
+			if _, err := p.ReadAt(seg, 0); err != nil {
+				return nil, fmt.Errorf("read PT_LOAD at 0x%x: %w", p.Vaddr, err)
+			}
 		}
-		copy(flat[uint32(p.Vaddr)-minVA:], seg)
+		name := ".text"
+		flags := uint32(xbeSecPreload | xbeSecExecutable)
+		if (p.Flags & elf.PF_W) != 0 {
+			name = ".data"
+			flags = xbeSecWritable | xbeSecPreload
+			if (p.Flags & elf.PF_X) != 0 {
+				flags |= xbeSecExecutable
+			}
+		}
+		sections = append(sections, XBESectionSpec{
+			Name:        name,
+			VirtualAddr: va,
+			VirtualSize: uint32(p.Memsz),
+			Flags:       flags,
+			Data:        seg,
+		})
 	}
-
-	sections := []XBESectionSpec{
-		{
-			Name:        ".text",
-			VirtualAddr: minVA,
-			VirtualSize: maxMemEnd - minVA,
-			Flags:       xbeSecWritable | xbeSecPreload | xbeSecExecutable,
-			Data:        flat,
-		},
+	if len(sections) == 0 {
+		return nil, fmt.Errorf("elf has no PT_LOAD segments")
 	}
 	sections = append(sections, extraSections...)
 

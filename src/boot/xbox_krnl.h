@@ -87,9 +87,9 @@ typedef struct {
  */
 typedef struct {
     PVOID    (__attribute__((stdcall)) *AvGetSavedDataAddress)(void);
-    NTSTATUS (__attribute__((stdcall)) *AvSendTVEncoderOption)(
+    void     (__attribute__((stdcall)) *AvSendTVEncoderOption)(
         PVOID register_base, ULONG option, ULONG param, ULONG *result);
-    NTSTATUS (__attribute__((stdcall)) *AvSetDisplayMode)(
+    ULONG    (__attribute__((stdcall)) *AvSetDisplayMode)(
         PVOID register_base, ULONG step, ULONG mode, ULONG format, ULONG pitch, ULONG frame_buffer);
     NTSTATUS (__attribute__((stdcall)) *HalReadSMBusValue)(UCHAR dev_addr, UCHAR cmd_code, UCHAR read_word, ULONG *value);
     void     (__attribute__((stdcall)) *HalReturnToFirmware)(ULONG routine);
