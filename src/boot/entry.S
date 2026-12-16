@@ -42,11 +42,11 @@ dxb_kernel_thunks:
     .long 0x800000AB  /* 171: MmFreeContiguousMemory */
     .long 0x800000AD  /* 173: MmGetPhysicalAddress */
     .long 0x800000B1  /* 177: MmMapIoSpace */
-    .long 0x800000B3  /* 179: MmQueryStatistics */
+    .long 0x800000B5  /* 181: MmQueryStatistics */
     .long 0x800000BB  /* 187: NtClose */
     .long 0x800000C4  /* 196: NtDeviceIoControlFile */
     .long 0x800000CA  /* 202: NtOpenFile */
     .long 0x800000DB  /* 219: NtReadFile */
     .long 0x80000144  /* 324: XboxKrnlVersion */
-    .long 0x80000160  /* 352: XeImageFileName */
+    .long 0x80000146  /* 326: XeImageFileName */
     .long 0x00000000  /* Terminator */
