@@ -26,3 +26,7 @@ Requires an `i686-elf` cross-toolchain (`i686-elf-gcc` and `i686-elf-ld` on `PAT
 ```sh
 go -C tools/build run . -root ../.. -out build/DustyXBCloner.xbe
 ```
+
+## Support
+
+Appreciate any support to keep projects flowing! [Support on Ko-fi](https://ko-fi.com/dust08)
