@@ -4,7 +4,7 @@
 #include "../util/mem.h"
 
 static bool parse_u64_dec(const char *s, size_t len, uint64_t *out) {
-    if (len == 0u) {
+    if (len == 0u || len > 20u) {
         return false;
     }
     uint64_t val = 0u;
@@ -12,7 +12,11 @@ static bool parse_u64_dec(const char *s, size_t len, uint64_t *out) {
         if (s[i] < '0' || s[i] > '9') {
             return false;
         }
-        val = val * 10u + (uint64_t)(s[i] - '0');
+        uint64_t digit = (uint64_t)(s[i] - '0');
+        if (val > 1844674407370955161ULL || (val == 1844674407370955161ULL && digit > 5u)) {
+            return false;
+        }
+        val = val * 10u + digit;
     }
     *out = val;
     return true;
@@ -50,10 +54,12 @@ static void parse_range_header(const char *val, size_t len, dxb_http_request_t *
         dash++;
     }
     if (dash == len) {
+        req->range_invalid = true;
         return;
     }
     uint64_t start = 0;
     if (!parse_u64_dec(val, dash, &start)) {
+        req->range_invalid = true;
         return;
     }
     size_t after = dash + 1u;
@@ -63,12 +69,14 @@ static void parse_range_header(const char *val, size_t len, dxb_http_request_t *
     uint64_t end = UINT64_MAX;
     if (after < len) {
         if (!parse_u64_dec(val + after, len - after, &end) || end < start) {
+            req->range_invalid = true;
             return;
         }
     }
-    req->has_range   = true;
-    req->range_start = start;
-    req->range_end   = end;
+    req->has_range     = true;
+    req->range_invalid = false;
+    req->range_start   = start;
+    req->range_end     = end;
 }
 
 bool dxb_http_parse_request(const char *raw, size_t raw_len, dxb_http_request_t *req) {
@@ -241,20 +249,21 @@ static void route_partition_backup(const dxb_http_context_t *ctx,
     uint64_t start = 0u;
     uint64_t end   = total - 1u;
 
+    if (req->range_invalid || (req->has_range && req->range_start >= total)) {
+        static const char msg[] = "{\"error\":\"range_not_satisfiable\"}";
+        dxb_strbuf_t sb;
+        dxb_sb_init(&sb, scratch_buf, scratch_cap);
+        dxb_sb_puts(&sb, msg);
+        resp->status_code  = 416;
+        resp->status_text  = "Range Not Satisfiable";
+        resp->content_type = "application/json";
+        resp->body_kind    = DXB_HTTP_BODY_STATIC;
+        resp->body_ptr     = (const uint8_t *)scratch_buf;
+        resp->body_len     = sb.len;
+        return;
+    }
+
     if (req->has_range) {
-        if (req->range_start >= total) {
-            static const char msg[] = "{\"error\":\"range_not_satisfiable\"}";
-            dxb_strbuf_t sb;
-            dxb_sb_init(&sb, scratch_buf, scratch_cap);
-            dxb_sb_puts(&sb, msg);
-            resp->status_code  = 416;
-            resp->status_text  = "Range Not Satisfiable";
-            resp->content_type = "application/json";
-            resp->body_kind    = DXB_HTTP_BODY_STATIC;
-            resp->body_ptr     = (const uint8_t *)scratch_buf;
-            resp->body_len     = sb.len;
-            return;
-        }
         start = req->range_start;
         if (req->range_end != UINT64_MAX && req->range_end < end) {
             end = req->range_end;

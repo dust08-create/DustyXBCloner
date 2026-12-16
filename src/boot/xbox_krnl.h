@@ -90,6 +90,12 @@ typedef struct {
     NTSTATUS (__attribute__((stdcall)) *HalReadSMBusValue)(UCHAR dev_addr, UCHAR cmd_code, UCHAR read_word, ULONG *value);
     void     (__attribute__((stdcall)) *HalReturnToFirmware)(ULONG routine);
     void     (__attribute__((stdcall)) *KeStallExecutionProcessor)(ULONG microseconds);
+    PVOID    (__attribute__((stdcall)) *MmAllocateContiguousMemoryEx)(
+        ULONG number_of_bytes, ULONG lowest_addr, ULONG highest_addr,
+        ULONG alignment, ULONG protect);
+    void     (__attribute__((stdcall)) *MmFreeContiguousMemory)(PVOID base_addr);
+    ULONG    (__attribute__((stdcall)) *MmGetPhysicalAddress)(PVOID base_addr);
+    PVOID    (__attribute__((stdcall)) *MmMapIoSpace)(ULONG phys_addr, ULONG number_of_bytes, ULONG protect);
     NTSTATUS (__attribute__((stdcall)) *MmQueryStatistics)(XBOX_MM_STATISTICS *stats);
     NTSTATUS (__attribute__((stdcall)) *NtClose)(HANDLE handle);
     NTSTATUS (__attribute__((stdcall)) *NtDeviceIoControlFile)(

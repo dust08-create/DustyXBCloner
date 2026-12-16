@@ -1,0 +1,393 @@
+#include "net_iface.h"
+#include "http_server.h"
+#include "../boot/xbox_krnl.h"
+#include "../storage/part_reader.h"
+#include "../util/mem.h"
+
+#include <network/network_stack.h>
+#include <network/network_card.h>
+
+/*
+ * Live MCPX NVNet + DHCP + mDNS + TCP :8080 HTTP/1.1 Server Driver
+ *
+ * Uses the vendored OXOS shared network stack (GPL-2.0) with static/contiguous
+ * memory pools totaling ~710 KiB (well within the 64 MB stock Xbox budget).
+ */
+
+namespace {
+
+constexpr uint32_t RX_DESC_COUNT    = 64u;
+constexpr uint32_t TX_DESC_COUNT    = 32u;
+constexpr uint32_t TCP_MAX_CONNS    = 4u;
+constexpr uint32_t TCP_RX_BUF_SIZE  = 16384u;
+constexpr uint32_t TCP_TX_BUF_SIZE  = 65536u;
+constexpr uint32_t REQ_HEAD_CAP     = 4096u;
+constexpr uint32_t RESP_HDR_CAP     = 1024u;
+constexpr uint32_t RESP_SCRATCH_CAP = 8192u;
+constexpr uint32_t STREAM_BUF_CAP   = 32768u;
+
+constexpr ULONG PAGE_READWRITE = 0x004u;
+constexpr ULONG PAGE_NOCACHE   = 0x200u;
+
+enum ConnPhase : uint8_t {
+    CONN_IDLE = 0,
+    CONN_READ_HEAD,
+    CONN_SEND_HEAD,
+    CONN_SEND_BODY,
+    CONN_CLOSING
+};
+
+struct HttpConn {
+    ConnPhase           phase;
+    int32_t             tcp_id;
+    char                req_buf[REQ_HEAD_CAP];
+    size_t              req_len;
+    bool                is_head_method;
+    dxb_http_response_t resp;
+    char                hdr_buf[RESP_HDR_CAP];
+    size_t              hdr_len;
+    size_t              hdr_sent;
+    char                scratch[RESP_SCRATCH_CAP];
+    size_t              static_sent;
+    dxb_part_reader_t   part_reader;
+    uint64_t            part_pos;
+    uint64_t            part_remaining;
+    uint8_t             stream_buf[STREAM_BUF_CAP];
+    size_t              stream_len;
+    size_t              stream_sent;
+};
+
+static const dxb_http_context_t *g_http_ctx = nullptr;
+static bool     g_net_started = false;
+static uint8_t *g_desc_mem    = nullptr;
+static uint8_t *g_frame_mem   = nullptr;
+static uint8_t  g_tcp_state[oxos::network::TcpMemorySize(TCP_MAX_CONNS)];
+static uint8_t  g_tcp_buffers[TCP_MAX_CONNS * (TCP_RX_BUF_SIZE + TCP_TX_BUF_SIZE)];
+static HttpConn g_conns[TCP_MAX_CONNS];
+static char     g_ip_text[24] = "0.0.0.0";
+static oxos::network::NETWORK_STATE g_last_state = oxos::network::NetNoLink;
+
+/* Monotonic millisecond clock from Xbox ACPI PM timer (0x8008 @ 3.375 MHz) */
+static uint32_t g_pm_last = 0;
+static uint32_t g_pm_rem  = 0;
+static uint32_t g_ms_now  = 0;
+static bool     g_pm_init = false;
+
+static uint32_t pm_milliseconds() {
+    uint32_t now = oxos::network::CardTicks() & 0x00FFFFFFu;
+    if (!g_pm_init) {
+        g_pm_last = now;
+        g_pm_init = true;
+        return 0u;
+    }
+    uint32_t delta = (now - g_pm_last) & 0x00FFFFFFu;
+    g_pm_last = now;
+    g_pm_rem += delta;
+    while (g_pm_rem >= 3375u) {
+        g_pm_rem -= 3375u;
+        g_ms_now++;
+    }
+    return g_ms_now;
+}
+
+static void extract_mac_from_handoff(const oxos_handoff_block_t *h, uint8_t mac[6]) {
+    if (h != nullptr && (h->flags & OXOS_HANDOFF_FLAG_EEPROM_OK) != 0u) {
+        const uint8_t *e = &h->eeprom[0x40];
+        bool all_zero = true, all_ff = true;
+        for (int i = 0; i < 6; i++) {
+            if (e[i] != 0x00u) all_zero = false;
+            if (e[i] != 0xFFu) all_ff = false;
+        }
+        if (!all_zero && !all_ff && (e[0] & 1u) == 0u) {
+            dxb_memcpy(mac, e, 6u);
+            return;
+        }
+    }
+    /* Locally-administered fallback MAC ("DXB\x01") */
+    mac[0] = 0x02u;
+    mac[1] = 0x44u;
+    mac[2] = 0x58u;
+    mac[3] = 0x42u;
+    mac[4] = 0x00u;
+    mac[5] = 0x01u;
+}
+
+static bool has_header_terminator(const char *buf, size_t len) {
+    if (len < 4u) {
+        return false;
+    }
+    for (size_t i = 0; i + 3u < len; i++) {
+        if (buf[i] == '\r' && buf[i + 1u] == '\n' &&
+            buf[i + 2u] == '\r' && buf[i + 3u] == '\n') {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void reset_conn(HttpConn *c) {
+    dxb_part_reader_close(&c->part_reader);
+    dxb_memset(c, 0, sizeof(*c));
+    c->phase  = CONN_IDLE;
+    c->tcp_id = -1;
+}
+
+static void finish_conn(HttpConn *c) {
+    if (c->tcp_id >= 0) {
+        oxos::network::CloseTcp(c->tcp_id);
+    }
+    dxb_part_reader_close(&c->part_reader);
+    c->phase = CONN_CLOSING;
+}
+
+static void pump_conn(HttpConn *c) {
+    if (c->phase == CONN_IDLE) {
+        return;
+    }
+    if (!oxos::network::IsTcpOpen(c->tcp_id)) {
+        reset_conn(c);
+        return;
+    }
+
+    if (c->phase == CONN_READ_HEAD) {
+        if (c->req_len + 1u < REQ_HEAD_CAP) {
+            uint32_t got = oxos::network::ReceiveTcp(
+                c->tcp_id,
+                c->req_buf + c->req_len,
+                (uint32_t)(REQ_HEAD_CAP - 1u - c->req_len));
+            c->req_len += got;
+            c->req_buf[c->req_len] = '\0';
+        }
+
+        if (has_header_terminator(c->req_buf, c->req_len) ||
+            c->req_len + 1u >= REQ_HEAD_CAP ||
+            oxos::network::TcpPeerClosed(c->tcp_id)) {
+            dxb_http_request_t req;
+            if (!dxb_http_parse_request(c->req_buf, c->req_len, &req)) {
+                static const char bad[] = "{\"error\":\"bad_request\"}";
+                c->resp.status_code  = 400;
+                c->resp.status_text  = "Bad Request";
+                c->resp.content_type = "application/json";
+                c->resp.body_kind    = DXB_HTTP_BODY_STATIC;
+                c->resp.body_ptr     = (const uint8_t *)bad;
+                c->resp.body_len     = sizeof(bad) - 1u;
+                c->is_head_method    = false;
+            } else {
+                dxb_http_context_t live_ctx = *g_http_ctx;
+                live_ctx.ip_str = dxb_net_ip_str();
+                c->is_head_method = (dxb_strcmp(req.method, "HEAD") == 0);
+                dxb_http_route(&live_ctx, &req, &c->resp, c->scratch, sizeof(c->scratch));
+
+                if (!c->is_head_method && c->resp.body_kind == DXB_HTTP_BODY_PARTITION) {
+                    if (!dxb_part_reader_open(&c->part_reader, c->resp.partition_index)) {
+                        static const char err[] = "{\"error\":\"partition_open_failed\"}";
+                        c->resp.status_code  = 500;
+                        c->resp.status_text  = "Internal Server Error";
+                        c->resp.content_type = "application/json";
+                        c->resp.body_kind    = DXB_HTTP_BODY_STATIC;
+                        c->resp.body_ptr     = (const uint8_t *)err;
+                        c->resp.body_len     = sizeof(err) - 1u;
+                    } else {
+                        c->part_pos       = c->resp.stream_offset;
+                        c->part_remaining = c->resp.stream_length;
+                    }
+                }
+            }
+
+            c->hdr_len  = dxb_http_format_headers(&c->resp, c->hdr_buf, sizeof(c->hdr_buf));
+            c->hdr_sent = 0u;
+            c->phase    = CONN_SEND_HEAD;
+        }
+    }
+
+    if (c->phase == CONN_SEND_HEAD) {
+        if (c->hdr_sent < c->hdr_len) {
+            uint32_t sent = oxos::network::SendTcp(
+                c->tcp_id, c->hdr_buf + c->hdr_sent, (uint32_t)(c->hdr_len - c->hdr_sent));
+            c->hdr_sent += sent;
+        }
+        if (c->hdr_sent >= c->hdr_len) {
+            if (c->is_head_method || c->resp.body_kind == DXB_HTTP_BODY_NONE) {
+                finish_conn(c);
+            } else {
+                c->phase = CONN_SEND_BODY;
+            }
+        }
+    }
+
+    if (c->phase == CONN_SEND_BODY) {
+        if (c->resp.body_kind == DXB_HTTP_BODY_STATIC || c->resp.body_kind == DXB_HTTP_BODY_EEPROM) {
+            if (c->static_sent < c->resp.body_len) {
+                uint32_t sent = oxos::network::SendTcp(
+                    c->tcp_id,
+                    c->resp.body_ptr + c->static_sent,
+                    (uint32_t)(c->resp.body_len - c->static_sent));
+                c->static_sent += sent;
+            }
+            if (c->static_sent >= c->resp.body_len) {
+                finish_conn(c);
+            }
+        } else if (c->resp.body_kind == DXB_HTTP_BODY_PARTITION) {
+            if (c->stream_sent < c->stream_len) {
+                uint32_t sent = oxos::network::SendTcp(
+                    c->tcp_id,
+                    c->stream_buf + c->stream_sent,
+                    (uint32_t)(c->stream_len - c->stream_sent));
+                c->stream_sent += sent;
+            }
+            if (c->stream_sent >= c->stream_len) {
+                if (c->part_remaining == 0u) {
+                    finish_conn(c);
+                } else {
+                    size_t want = (c->part_remaining > STREAM_BUF_CAP)
+                                      ? STREAM_BUF_CAP
+                                      : (size_t)c->part_remaining;
+                    size_t got = dxb_part_reader_read(&c->part_reader, c->part_pos, c->stream_buf, want);
+                    if (got == 0u) {
+                        finish_conn(c);
+                    } else {
+                        c->part_pos       += got;
+                        c->part_remaining -= got;
+                        c->stream_len      = got;
+                        c->stream_sent     = 0u;
+                        uint32_t sent = oxos::network::SendTcp(c->tcp_id, c->stream_buf, (uint32_t)got);
+                        c->stream_sent += sent;
+                    }
+                }
+            }
+        }
+    }
+
+    if (c->phase == CONN_CLOSING) {
+        if (oxos::network::TcpAllSent(c->tcp_id)) {
+            reset_conn(c);
+        }
+    }
+}
+
+} // namespace
+
+extern "C" {
+
+bool dxb_net_init(const dxb_http_context_t *http_ctx) {
+    g_http_ctx = http_ctx;
+    for (uint32_t i = 0; i < TCP_MAX_CONNS; i++) {
+        reset_conn(&g_conns[i]);
+    }
+
+    if (dxb_kernel_thunks.MmAllocateContiguousMemoryEx == nullptr ||
+        dxb_kernel_thunks.MmGetPhysicalAddress == nullptr) {
+        return false;
+    }
+
+    /* Allocate 4 KiB uncached NVNet descriptor ring + 192 KiB contiguous frame buffers below 64 MB */
+    constexpr ULONG max_dma_phys = 0x03FFFFFFu;
+    g_desc_mem = (uint8_t *)dxb_kernel_thunks.MmAllocateContiguousMemoryEx(
+        4096u, 0u, max_dma_phys, 4096u, PAGE_READWRITE | PAGE_NOCACHE);
+    if (g_desc_mem == nullptr) {
+        return false;
+    }
+
+    const ULONG frames_bytes = (RX_DESC_COUNT + TX_DESC_COUNT) * NIC_BUFFER;
+    g_frame_mem = (uint8_t *)dxb_kernel_thunks.MmAllocateContiguousMemoryEx(
+        frames_bytes, 0u, max_dma_phys, 4096u, PAGE_READWRITE);
+    if (g_frame_mem == nullptr) {
+        return false;
+    }
+
+    oxos::network::NETWORK_SETTINGS cfg;
+    dxb_memset(&cfg, 0, sizeof(cfg));
+    extract_mac_from_handoff(http_ctx != nullptr ? http_ctx->handoff : nullptr, cfg.Mac);
+    cfg.FixedIp[0]          = 192u;
+    cfg.FixedIp[1]          = 168u;
+    cfg.FixedIp[2]          = 1u;
+    cfg.FixedIp[3]          = 99u;
+    cfg.TcpPort             = DXB_HTTP_PORT;
+    cfg.HostName            = "DustyXBCloner";
+    cfg.Milliseconds        = pm_milliseconds;
+    cfg.Descriptors         = g_desc_mem;
+    cfg.DescriptorsPhysical = dxb_kernel_thunks.MmGetPhysicalAddress(g_desc_mem);
+    cfg.Frames              = g_frame_mem;
+    cfg.FramesPhysical      = dxb_kernel_thunks.MmGetPhysicalAddress(g_frame_mem);
+    cfg.ReceiveCount        = RX_DESC_COUNT;
+    cfg.TransmitCount       = TX_DESC_COUNT;
+    cfg.Tcp                 = g_tcp_state;
+    cfg.TcpBuffers          = g_tcp_buffers;
+    cfg.TcpConnections      = TCP_MAX_CONNS;
+    cfg.TcpReceiveSize      = TCP_RX_BUF_SIZE;
+    cfg.TcpSendSize         = TCP_TX_BUF_SIZE;
+    cfg.TcpIdleMs           = 30000u;
+
+    g_net_started = oxos::network::StartNetwork(cfg);
+    g_last_state  = oxos::network::NetworkState();
+    return g_net_started;
+}
+
+bool dxb_net_poll(void) {
+    if (!g_net_started) {
+        return false;
+    }
+
+    oxos::network::PollNetwork();
+
+    /* Accept any newly established TCP connection on :8080 */
+    for (;;) {
+        int32_t id = oxos::network::AcceptTcp();
+        if (id < 0) {
+            break;
+        }
+        bool placed = false;
+        for (uint32_t i = 0; i < TCP_MAX_CONNS; i++) {
+            if (g_conns[i].phase == CONN_IDLE) {
+                reset_conn(&g_conns[i]);
+                g_conns[i].phase  = CONN_READ_HEAD;
+                g_conns[i].tcp_id = id;
+                placed = true;
+                break;
+            }
+        }
+        if (!placed) {
+            oxos::network::CloseTcp(id);
+        }
+    }
+
+    for (uint32_t i = 0; i < TCP_MAX_CONNS; i++) {
+        pump_conn(&g_conns[i]);
+    }
+
+    /* Notify caller when network state or IP changes so UI can redraw */
+    oxos::network::NETWORK_STATE st = oxos::network::NetworkState();
+    char cur_ip[24];
+    cur_ip[0] = '\0';
+    oxos::network::IpAddressText(cur_ip, sizeof(cur_ip));
+    if (cur_ip[0] == '\0') {
+        dxb_memcpy(cur_ip, "0.0.0.0", 8u);
+    }
+
+    bool changed = (st != g_last_state) || (dxb_strcmp(cur_ip, g_ip_text) != 0);
+    if (changed) {
+        g_last_state = st;
+        dxb_memcpy(g_ip_text, cur_ip, sizeof(g_ip_text));
+    }
+    return changed;
+}
+
+const char *dxb_net_status_str(void) {
+    if (!g_net_started) {
+        return "NIC INIT FAILED";
+    }
+    switch (oxos::network::NetworkState()) {
+        case oxos::network::NetNoLink: return "NO LINK";
+        case oxos::network::NetAsking: return "DHCP...";
+        case oxos::network::NetLeased: return "DHCP READY";
+        case oxos::network::NetFixed:  return "STATIC READY";
+        case oxos::network::NetTaken:  return "NIC TAKEN";
+        default:                       return "UNKNOWN";
+    }
+}
+
+const char *dxb_net_ip_str(void) {
+    return g_ip_text;
+}
+
+} // extern "C"

@@ -13,12 +13,19 @@ import (
 var targetSources = []string{
 	"src/boot/entry.S",
 	"src/boot/host_probe.c",
+	"src/boot/oxos_switch.c",
 	"src/util/mem.c",
+	"src/util/libc_shim.c",
 	"src/format/oxb_format.c",
+	"src/storage/part_reader.c",
 	"src/ui/fb_ui.c",
 	"src/net/http_server.c",
-	"src/net/net_lwip_stub.c",
+	"src/net/net_oxos.cpp",
 	"src/main.c",
+	"third_party/oxos_net/network/card.cpp",
+	"third_party/oxos_net/network/ip.cpp",
+	"third_party/oxos_net/network/mdns.cpp",
+	"third_party/oxos_net/network/tcp.cpp",
 }
 
 func findTool(toolchainBin, name string) (string, error) {
@@ -75,6 +82,11 @@ func main() {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
+	cxx, err := findTool(*toolchainBin, "clang")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v (needed for C++20 OXOS network stack)\n", err)
+		os.Exit(1)
+	}
 
 	buildDir := filepath.Join(absRoot, "build")
 	objDir := filepath.Join(buildDir, "obj")
@@ -101,18 +113,44 @@ func main() {
 		"-I" + filepath.Join(absRoot, "src"),
 	}
 
+	cxxflags := []string{
+		"--target=i686-elf",
+		"-m32",
+		"-march=pentium3",
+		"-mno-sse",
+		"-mno-mmx",
+		"-ffreestanding",
+		"-fno-exceptions",
+		"-fno-rtti",
+		"-fno-pic",
+		"-fno-pie",
+		"-fno-stack-protector",
+		"-fno-builtin",
+		"-Os",
+		"-std=c++20",
+		"-I" + filepath.Join(absRoot, "src"),
+		"-I" + filepath.Join(absRoot, "third_party", "oxos_net"),
+	}
+
 	var objs []string
 	for _, rel := range targetSources {
 		src := filepath.Join(absRoot, filepath.FromSlash(rel))
 		objName := strings.NewReplacer("/", "_", "\\", "_", ".", "_").Replace(rel) + ".o"
 		obj := filepath.Join(objDir, objName)
+		var tool string
 		var args []string
-		if strings.HasSuffix(rel, ".S") {
+		switch {
+		case strings.HasSuffix(rel, ".S"):
+			tool = gcc
 			args = []string{"-m32", "-c", src, "-o", obj}
-		} else {
+		case strings.HasSuffix(rel, ".cpp"):
+			tool = cxx
+			args = append(append([]string(nil), cxxflags...), "-c", src, "-o", obj)
+		default:
+			tool = gcc
 			args = append(append([]string(nil), cflags...), "-c", src, "-o", obj)
 		}
-		if err := runCmd(gcc, args...); err != nil {
+		if err := runCmd(tool, args...); err != nil {
 			fmt.Fprintf(os.Stderr, "compile failed: %v\n", err)
 			os.Exit(1)
 		}

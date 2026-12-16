@@ -44,6 +44,7 @@ func TestHostCUnitSuite(t *testing.T) {
 		"-Werror",
 		"-I" + filepath.Join(repoRoot, "src"),
 		filepath.Join(repoRoot, "tests", "host_test.c"),
+		filepath.Join(repoRoot, "src", "boot", "oxos_switch.c"),
 		filepath.Join(repoRoot, "src", "util", "mem.c"),
 		filepath.Join(repoRoot, "src", "format", "oxb_format.c"),
 		filepath.Join(repoRoot, "src", "net", "http_server.c"),

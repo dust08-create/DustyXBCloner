@@ -113,6 +113,10 @@ size_t oxb_serialize_info_json(const oxos_handoff_block_t *handoff,
                                size_t out_cap) {
     dxb_strbuf_t sb;
     dxb_sb_init(&sb, out_buf, out_cap);
+    if (handoff == NULL) {
+        dxb_sb_puts(&sb, "{\"error\":\"no_handoff\"}");
+        return sb.len;
+    }
 
     dxb_sb_puts(&sb, "{\"app\":\"DustyXBCloner\",\"version\":\"0.1.0-slice1\",");
     dxb_sb_puts(&sb, "\"handoff_valid\":");
@@ -174,6 +178,10 @@ size_t oxb_serialize_manifest_json(const oxos_handoff_block_t *handoff,
                                    size_t out_cap) {
     dxb_strbuf_t sb;
     dxb_sb_init(&sb, out_buf, out_cap);
+    if (handoff == NULL) {
+        dxb_sb_puts(&sb, "{\"error\":\"no_handoff\"}");
+        return sb.len;
+    }
 
     dxb_sb_puts(&sb, "{\"format\":\"oxb-v1\",\"scope\":\"");
     dxb_sb_put_json_escaped(&sb, scope != NULL ? scope : "C");
