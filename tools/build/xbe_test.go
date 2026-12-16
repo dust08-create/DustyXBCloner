@@ -1,0 +1,91 @@
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"testing"
+)
+
+func TestBuildXBERoundTrip(t *testing.T) {
+	payload := []byte{0x90, 0x90, 0xC3, 0x00}
+	xbe, err := BuildXBE(XBEConfig{
+		TitleID:         0x44584201,
+		TitleName:       "DustyXBCloner",
+		EntryPoint:      0x00011000,
+		KernelThunkAddr: 0x00011040,
+		Sections: []XBESectionSpec{
+			{
+				Name:        ".text",
+				VirtualAddr: 0x00011000,
+				VirtualSize: 0x2000,
+				Flags:       xbeSecWritable | xbeSecPreload | xbeSecExecutable,
+				Data:        payload,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildXBE failed: %v", err)
+	}
+
+	if string(xbe[0:4]) != "XBEH" {
+		t.Fatalf("bad magic: %q", string(xbe[0:4]))
+	}
+	if base := binary.LittleEndian.Uint32(xbe[0x104:]); base != xbeBaseAddress {
+		t.Fatalf("bad base address: 0x%08x", base)
+	}
+	if hdrSize := binary.LittleEndian.Uint32(xbe[0x108:]); hdrSize != xbeHeaderSize {
+		t.Fatalf("bad header size: 0x%x", hdrSize)
+	}
+	if nSec := binary.LittleEndian.Uint32(xbe[0x11C:]); nSec != 1 {
+		t.Fatalf("expected 1 section, got %d", nSec)
+	}
+
+	gotEntry := binary.LittleEndian.Uint32(xbe[0x128:]) ^ xbeXOREntryRetail
+	if gotEntry != 0x00011000 {
+		t.Fatalf("decoded entry point = 0x%08x, want 0x00011000", gotEntry)
+	}
+	gotThunk := binary.LittleEndian.Uint32(xbe[0x158:]) ^ xbeXORThunkRetail
+	if gotThunk != 0x00011040 {
+		t.Fatalf("decoded thunk addr = 0x%08x, want 0x00011040", gotThunk)
+	}
+
+	// Verify section SHA-1 digest
+	secHdrOff := binary.LittleEndian.Uint32(xbe[0x120:]) - xbeBaseAddress
+	rawAddr := binary.LittleEndian.Uint32(xbe[secHdrOff+0x0C:])
+	rawSize := binary.LittleEndian.Uint32(xbe[secHdrOff+0x10:])
+	if rawAddr != 0x1000 || rawSize != uint32(len(payload)) {
+		t.Fatalf("unexpected raw range: off=0x%x size=%d", rawAddr, rawSize)
+	}
+	wantDigest := xbeSectionDigest(payload)
+	gotDigest := xbe[secHdrOff+0x24 : secHdrOff+0x38]
+	if !bytes.Equal(gotDigest, wantDigest[:]) {
+		t.Fatalf("section SHA-1 mismatch: got %x want %x", gotDigest, wantDigest)
+	}
+}
+
+func TestBuildXBEWithKernelSection(t *testing.T) {
+	xbe, err := BuildXBE(XBEConfig{
+		EntryPoint:      0x00011000,
+		KernelThunkAddr: 0x00011100,
+		Sections: []XBESectionSpec{
+			{
+				Name:        ".text",
+				VirtualAddr: 0x00011000,
+				Flags:       xbeSecWritable | xbeSecPreload | xbeSecExecutable,
+				Data:        []byte{0xEB, 0xFE},
+			},
+			{
+				Name:        "H7KRNL",
+				VirtualAddr: 0x00200000,
+				Flags:       xbeSecWritable | xbeSecPreload,
+				Data:        bytes.Repeat([]byte{0xAA}, 512),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildXBE with H7KRNL failed: %v", err)
+	}
+	if nSec := binary.LittleEndian.Uint32(xbe[0x11C:]); nSec != 2 {
+		t.Fatalf("expected 2 sections, got %d", nSec)
+	}
+}

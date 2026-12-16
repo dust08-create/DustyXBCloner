@@ -9,3 +9,20 @@ Standalone Original Xbox Drive Backup & Restore `.xbe` powered by an embedded **
 - **Safe & 64 MB friendly:** Runs 100% from RAM (~26.4 MB active footprint) after switching to embedded OXOS + adopting the host kernel's partition table, with LZ4 + sparse zero-skipping and pre-write SHA-256 verification.
 
 See [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture, 64 MB memory budget, and 4-slice MVP roadmap.
+
+## Building & Testing
+
+### Host Unit Tests (Go + C)
+Requires Go 1.22+ and a host C compiler (`gcc` or `clang` on `PATH`, or via `HOST_CC`):
+
+```sh
+cd tools/build
+go test -v ./...
+```
+
+### Building `DustyXBCloner.xbe`
+Requires an `i686-elf` cross-toolchain (`i686-elf-gcc` and `i686-elf-ld` on `PATH`, or pointed to by `TOOLCHAIN_BIN`):
+
+```sh
+go -C tools/build run . -root ../.. -out build/DustyXBCloner.xbe
+```

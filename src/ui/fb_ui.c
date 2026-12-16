@@ -1,0 +1,165 @@
+#include "fb_ui.h"
+#include "font8x8.h"
+#include "../format/oxb_format.h"
+#include "../util/mem.h"
+
+#define COL_BG          0xFF0E141Bu
+#define COL_PANEL       0xFF16212Du
+#define COL_HEADER      0xFF107C10u /* Xbox Green */
+#define COL_TEXT        0xFFE6EDF3u
+#define COL_MUTED       0xFF8B949Eu
+#define COL_OK          0xFF3FB950u
+#define COL_WARN        0xFFD29922u
+
+void dxb_fb_init(dxb_fb_t *fb, uint32_t *pixels, uint32_t width, uint32_t height, uint32_t pitch_bytes) {
+    fb->pixels       = (volatile uint32_t *)pixels;
+    fb->width        = width;
+    fb->height       = height;
+    fb->pitch_pixels = pitch_bytes / 4u;
+}
+
+void dxb_fb_clear(dxb_fb_t *fb, uint32_t argb) {
+    if (fb->pixels == NULL) {
+        return;
+    }
+    for (uint32_t y = 0; y < fb->height; y++) {
+        volatile uint32_t *row = fb->pixels + (size_t)y * fb->pitch_pixels;
+        for (uint32_t x = 0; x < fb->width; x++) {
+            row[x] = argb;
+        }
+    }
+}
+
+void dxb_fb_rect(dxb_fb_t *fb, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t argb) {
+    if (fb->pixels == NULL || x >= fb->width || y >= fb->height) {
+        return;
+    }
+    if (x + w > fb->width) {
+        w = fb->width - x;
+    }
+    if (y + h > fb->height) {
+        h = fb->height - y;
+    }
+    for (uint32_t ry = 0; ry < h; ry++) {
+        volatile uint32_t *row = fb->pixels + (size_t)(y + ry) * fb->pitch_pixels + x;
+        for (uint32_t rx = 0; rx < w; rx++) {
+            row[rx] = argb;
+        }
+    }
+}
+
+static void draw_glyph(dxb_fb_t *fb, uint32_t x, uint32_t y, char ch, uint32_t fg, uint32_t bg, uint32_t scale) {
+    if (ch < 0x20 || ch > 0x7E) {
+        ch = '?';
+    }
+    const uint8_t *glyph = dxb_font8x8[(uint8_t)ch - 0x20u];
+    for (uint32_t row = 0; row < 8u; row++) {
+        uint8_t bits = glyph[row];
+        for (uint32_t col = 0; col < 8u; col++) {
+            uint32_t color = (bits & (0x80u >> col)) ? fg : bg;
+            dxb_fb_rect(fb, x + col * scale, y + row * scale, scale, scale, color);
+        }
+    }
+}
+
+void dxb_fb_draw_text(dxb_fb_t *fb, uint32_t x, uint32_t y, const char *text, uint32_t fg, uint32_t bg, uint32_t scale) {
+    if (fb->pixels == NULL || text == NULL) {
+        return;
+    }
+    if (scale == 0u) {
+        scale = 1u;
+    }
+    uint32_t cx = x;
+    while (*text != '\0') {
+        if (*text == '\n') {
+            cx = x;
+            y += 10u * scale;
+        } else {
+            if (cx + 8u * scale <= fb->width) {
+                draw_glyph(fb, cx, y, *text, fg, bg, scale);
+            }
+            cx += 8u * scale;
+        }
+        text++;
+    }
+}
+
+void dxb_ui_render_status(dxb_fb_t *fb,
+                          const oxos_handoff_block_t *handoff,
+                          const char *net_status,
+                          const char *ip_str) {
+    char line[128];
+    dxb_strbuf_t sb;
+
+    dxb_fb_clear(fb, COL_BG);
+
+    /* Top title banner */
+    dxb_fb_rect(fb, 0, 0, fb->width, 48, COL_HEADER);
+    dxb_fb_draw_text(fb, 20, 16, "DustyXBCloner v0.1 (Slice 1 MVP)", COL_TEXT, COL_HEADER, 2);
+
+    /* Console & Handoff Info Panel */
+    dxb_fb_rect(fb, 20, 64, fb->width - 40, 108, COL_PANEL);
+    dxb_fb_draw_text(fb, 32, 74, "SYSTEM & OXOS HANDOFF", COL_OK, COL_PANEL, 1);
+
+    dxb_sb_init(&sb, line, sizeof(line));
+    dxb_sb_puts(&sb, "RAM: ");
+    dxb_sb_put_u64(&sb, handoff->ram_total_bytes / (1024u * 1024u));
+    dxb_sb_puts(&sb, " MB   Host Kernel: ");
+    dxb_sb_put_u64(&sb, handoff->krnl_major);
+    dxb_sb_putc(&sb, '.');
+    dxb_sb_put_u64(&sb, handoff->krnl_minor);
+    dxb_sb_putc(&sb, '.');
+    dxb_sb_put_u64(&sb, handoff->krnl_build);
+    dxb_sb_putc(&sb, '.');
+    dxb_sb_put_u64(&sb, handoff->krnl_qfe);
+    dxb_fb_draw_text(fb, 32, 94, line, COL_TEXT, COL_PANEL, 1);
+
+    dxb_sb_init(&sb, line, sizeof(line));
+    dxb_sb_puts(&sb, "EEPROM (SMBus 0xA8): ");
+    dxb_sb_puts(&sb, (handoff->flags & OXOS_HANDOFF_FLAG_EEPROM_OK) ? "OK  CRC32=0x" : "UNAVAILABLE  CRC32=0x");
+    dxb_sb_put_hex(&sb, oxb_eeprom_crc32(handoff->eeprom), 8);
+    dxb_fb_draw_text(fb, 32, 112, line,
+                     (handoff->flags & OXOS_HANDOFF_FLAG_EEPROM_OK) ? COL_OK : COL_WARN,
+                     COL_PANEL, 1);
+
+    dxb_sb_init(&sb, line, sizeof(line));
+    dxb_sb_puts(&sb, "HTTP Server (:8080): http://");
+    dxb_sb_puts(&sb, ip_str != NULL ? ip_str : "0.0.0.0");
+    dxb_sb_puts(&sb, ":8080  [");
+    dxb_sb_puts(&sb, net_status != NULL ? net_status : "INIT");
+    dxb_sb_putc(&sb, ']');
+    dxb_fb_draw_text(fb, 32, 130, line, COL_TEXT, COL_PANEL, 1);
+
+    dxb_fb_draw_text(fb, 32, 148,
+                     "Google Drive (Device Flow / drive.file): Wired in Web UI (Slice 3)",
+                     COL_MUTED, COL_PANEL, 1);
+
+    /* Partition Table Panel */
+    dxb_fb_rect(fb, 20, 188, fb->width - 40, 268, COL_PANEL);
+    dxb_fb_draw_text(fb, 32, 198, "DETECTED PARTITIONS (HOST IOCTL PROBE)", COL_OK, COL_PANEL, 1);
+
+    uint32_t y = 218;
+    uint32_t shown = 0;
+    for (uint32_t i = 0; i < OXOS_MAX_PARTITIONS && y < 440; i++) {
+        const oxos_partition_entry_t *pe = &handoff->partitions[i];
+        if ((pe->flags & OXOS_PART_FLAG_PRESENT) == 0u) {
+            continue;
+        }
+        dxb_sb_init(&sb, line, sizeof(line));
+        dxb_sb_puts(&sb, "Part");
+        dxb_sb_put_u64(&sb, pe->partition_index);
+        dxb_sb_puts(&sb, " (");
+        dxb_sb_puts(&sb, oxos_partition_label(pe->partition_index));
+        dxb_sb_puts(&sb, ")  Size: ");
+        dxb_sb_put_u64(&sb, pe->length_bytes / (1024u * 1024u));
+        dxb_sb_puts(&sb, " MiB  Offset: ");
+        dxb_sb_put_u64(&sb, pe->starting_offset_bytes / (1024u * 1024u));
+        dxb_sb_puts(&sb, " MiB");
+        dxb_fb_draw_text(fb, 32, y, line, COL_TEXT, COL_PANEL, 1);
+        y += 16u;
+        shown++;
+    }
+    if (shown == 0u) {
+        dxb_fb_draw_text(fb, 32, 224, "No partitions reported by host kernel.", COL_WARN, COL_PANEL, 1);
+    }
+}
