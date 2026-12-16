@@ -35,6 +35,8 @@ _start:
 .global dxb_kernel_thunks
 dxb_kernel_thunks:
     .long 0x80000001  /* 1:   AvGetSavedDataAddress */
+    .long 0x80000002  /* 2:   AvSendTVEncoderOption */
+    .long 0x80000003  /* 3:   AvSetDisplayMode */
     .long 0x8000002D  /* 45:  HalReadSMBusValue */
     .long 0x80000031  /* 49:  HalReturnToFirmware */
     .long 0x80000097  /* 151: KeStallExecutionProcessor */
