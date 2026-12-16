@@ -38,6 +38,10 @@ dxb_kernel_thunks:
     .long 0x8000002D  /* 45:  HalReadSMBusValue */
     .long 0x80000031  /* 49:  HalReturnToFirmware */
     .long 0x80000097  /* 151: KeStallExecutionProcessor */
+    .long 0x800000A6  /* 166: MmAllocateContiguousMemoryEx */
+    .long 0x800000AB  /* 171: MmFreeContiguousMemory */
+    .long 0x800000AD  /* 173: MmGetPhysicalAddress */
+    .long 0x800000B1  /* 177: MmMapIoSpace */
     .long 0x800000B3  /* 179: MmQueryStatistics */
     .long 0x800000BB  /* 187: NtClose */
     .long 0x800000C4  /* 196: NtDeviceIoControlFile */

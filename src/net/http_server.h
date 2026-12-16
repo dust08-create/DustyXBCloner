@@ -20,6 +20,7 @@ typedef struct {
     char     path[DXB_HTTP_PATH_MAX];
     char     query[DXB_HTTP_QUERY_MAX];
     bool     has_range;
+    bool     range_invalid;
     uint64_t range_start;
     uint64_t range_end; /* UINT64_MAX if open-ended (bytes=N-) */
 } dxb_http_request_t;

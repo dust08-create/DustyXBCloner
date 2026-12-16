@@ -3,6 +3,7 @@
 #include <stdlib.h>
 
 #include "boot/handoff.h"
+#include "boot/oxos_switch.h"
 #include "format/oxb_format.h"
 #include "net/http_server.h"
 #include "util/mem.h"
@@ -198,12 +199,69 @@ static void test_http_routing(void) {
     ASSERT_TRUE(dxb_http_parse_request(r_404, strlen(r_404), &req));
     dxb_http_route(&ctx, &req, &resp, scratch, sizeof(scratch));
     ASSERT_EQ_INT(resp.status_code, 404);
+
+    /* 8. Overflowing >20-digit / uint64_t overflow Range header -> 416 */
+    const char *r_ovf = "GET /api/v1/backup/c HTTP/1.1\r\nHost: xbox\r\nRange: bytes=99999999999999999999999-\r\n\r\n";
+    ASSERT_TRUE(dxb_http_parse_request(r_ovf, strlen(r_ovf), &req));
+    ASSERT_TRUE(req.range_invalid);
+    dxb_http_route(&ctx, &req, &resp, scratch, sizeof(scratch));
+    ASSERT_EQ_INT(resp.status_code, 416);
+
+    const char *r_ovf2 = "GET /api/v1/backup/c HTTP/1.1\r\nHost: xbox\r\nRange: bytes=18446744073709551616-\r\n\r\n";
+    ASSERT_TRUE(dxb_http_parse_request(r_ovf2, strlen(r_ovf2), &req));
+    ASSERT_TRUE(req.range_invalid);
+    dxb_http_route(&ctx, &req, &resp, scratch, sizeof(scratch));
+    ASSERT_EQ_INT(resp.status_code, 416);
+}
+
+static void test_null_guards_and_oxos_switch(void) {
+    char buf[256];
+    size_t n1 = oxb_serialize_info_json(NULL, "192.168.1.42", buf, sizeof(buf));
+    ASSERT_TRUE(n1 > 0 && strstr(buf, "no_handoff") != NULL);
+    size_t n2 = oxb_serialize_manifest_json(NULL, "C", true, true, buf, sizeof(buf));
+    ASSERT_TRUE(n2 > 0 && strstr(buf, "no_handoff") != NULL);
+
+    /* 64 MB and 128 MB consoles must both pass stage layout validation */
+    ASSERT_EQ_INT(
+        oxos_validate_stage_layout(64u * 1024u * 1024u, 0x02000000u, 0x00100000u, 0x00080000u, 0x03C00000u, 640u * 480u * 4u),
+        OXOS_SW_OK);
+    ASSERT_EQ_INT(
+        oxos_validate_stage_layout(128u * 1024u * 1024u, 0x02000000u, 0x00100000u, 0x00080000u, 0x03C00000u, 640u * 480u * 4u),
+        OXOS_SW_OK);
+    /* Staging block overlapping framebuffer must be rejected */
+    ASSERT_EQ_INT(
+        oxos_validate_stage_layout(64u * 1024u * 1024u, 0x03B00000u, 0x00080000u, 0x00040000u, 0x03B20000u, 0x00040000u),
+        OXOS_SW_ERR_FB_OVERLAP);
+
+    /* Synthetic valid PE kernel image targeting 0x80010000 */
+    uint8_t pe[1024];
+    dxb_memset(pe, 0, sizeof(pe));
+    pe[0] = 'M'; pe[1] = 'Z';
+    pe[0x3C] = 0x80; /* e_lfanew */
+    pe[0x80] = 'P'; pe[0x81] = 'E';
+    pe[0x80 + 0x28] = 0x00; pe[0x80 + 0x29] = 0x02; /* EntryPoint RVA = 0x200 */
+    pe[0x80 + 0x34] = 0x00; pe[0x80 + 0x35] = 0x00; pe[0x80 + 0x36] = 0x01; pe[0x80 + 0x37] = 0x80; /* 0x80010000 */
+    pe[0x80 + 0x50] = 0x00; pe[0x80 + 0x51] = 0x04; /* SizeOfImage = 1024 */
+    oxos_kernel_pe_info_t ki;
+    ASSERT_EQ_INT(oxos_validate_kernel_pe(pe, sizeof(pe), &ki), OXOS_SW_OK);
+    ASSERT_EQ_INT(ki.entry_va, 0x80010200u);
+
+    /* OXOS v3 Hand-Over record generation */
+    oxos_handoff_block_t h;
+    populate_mock_handoff(&h);
+    uint8_t ho[OXOS_HO_V3_BYTES];
+    ASSERT_TRUE(oxos_build_handover_v3(&h, 0x02002000u, ho));
+    ASSERT_TRUE(memcmp(ho + 0x00, "OXKF", 4) == 0);
+    ASSERT_TRUE(memcmp(ho + 0x144, "OXKT", 4) == 0);
+    ASSERT_TRUE(memcmp(ho + 0x148, "OXKP", 4) == 0);
+    ASSERT_TRUE(memcmp(ho + 0x290, "OXKE", 4) == 0);
 }
 
 int main(void) {
     test_handoff_and_eeprom();
     test_oxc_headers_and_manifest();
     test_http_routing();
+    test_null_guards_and_oxos_switch();
 
     if (g_failures != 0) {
         fprintf(stderr, "Host C unit tests FAILED (%d failures)\n", g_failures);
