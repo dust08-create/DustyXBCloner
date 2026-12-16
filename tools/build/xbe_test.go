@@ -53,6 +53,19 @@ func TestBuildXBERoundTrip(t *testing.T) {
 	if gotThunk != 0x00011040 {
 		t.Fatalf("decoded thunk addr = 0x%08x, want 0x00011040", gotThunk)
 	}
+	if peBase := binary.LittleEndian.Uint32(xbe[0x13C:]); peBase != xbeBaseAddress {
+		t.Fatalf("PEBaseAddress = 0x%08x, want 0x%08x", peBase, xbeBaseAddress)
+	}
+	if dbgW := binary.LittleEndian.Uint32(xbe[0x154:]); dbgW <= xbeBaseAddress {
+		t.Fatalf("DebugUnicodeFileNameAddress not set: 0x%08x", dbgW)
+	}
+	if numLibs := binary.LittleEndian.Uint32(xbe[0x160:]); numLibs != 1 {
+		t.Fatalf("NumberOfLibraryVersions = %d, want 1", numLibs)
+	}
+	kernLibAddr := binary.LittleEndian.Uint32(xbe[0x168:])
+	if kernLibAddr <= xbeBaseAddress || string(xbe[kernLibAddr-xbeBaseAddress:kernLibAddr-xbeBaseAddress+8]) != "XBOXKRNL" {
+		t.Fatalf("KernelLibraryVersion missing XBOXKRNL at 0x%08x", kernLibAddr)
+	}
 
 	// Verify section SHA-1 digest
 	secHdrOff := binary.LittleEndian.Uint32(xbe[0x120:]) - xbeBaseAddress
@@ -113,6 +126,8 @@ func TestKernelThunkOrdinals(t *testing.T) {
 
 	wantOrdinals := []uint32{
 		1,   // AvGetSavedDataAddress
+		2,   // AvSendTVEncoderOption
+		3,   // AvSetDisplayMode
 		45,  // HalReadSMBusValue
 		49,  // HalReturnToFirmware
 		151, // KeStallExecutionProcessor

@@ -318,6 +318,9 @@ bool dxb_net_init(const dxb_http_context_t *http_ctx) {
     cfg.TcpSendSize         = TCP_TX_BUF_SIZE;
     cfg.TcpIdleMs           = 30000u;
 
+    /* Quiesce any active host/dashboard NIC DMA cleanly before programming rings */
+    oxos::network::ResetCard();
+
     g_net_started = oxos::network::StartNetwork(cfg);
     g_last_state  = oxos::network::NetworkState();
     return g_net_started;
