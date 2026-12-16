@@ -1,0 +1,19 @@
+# Build outputs
+/build/
+*.o
+*.elf
+*.bin
+*.xbe
+*.exe
+*.out
+
+# IDE / OS
+.DS_Store
+Thumbs.db
+.vscode/
+
+# Local secrets / dumps (never commit)
+*.ini
+eeprom*.bin
+*.oxc
+*.oxb
