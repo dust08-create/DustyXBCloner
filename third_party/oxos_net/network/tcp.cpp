@@ -1,4 +1,6 @@
-// TCP for the network stack: a server on Settings.TcpPort with Settings.TcpConnections connections (spec/oxos_internal/31_upload_server.md §2).
+// TCP for the network stack: a server on Settings.TcpPort with Settings.TcpConnections connections (spec/oxos_internal/31_upload_server.md §2), and client
+// connections (ConnectTcp) from ephemeral ports in the same pool: SYN_SENT, then established on the peer's SYN|ACK, then as for a server connection. A
+// connection is matched on the peer's address and port and our local port.
 //
 // Kept simple, as one HTTP request per connection on the local network allows:
 // - receiving: in-order data only. A segment past a gap is dropped and the expected one asked for again (a duplicate ACK). One ACK per connection after each
@@ -22,7 +24,7 @@ constexpr uint16_t MSS = 1460;
 constexpr uint32_t RETRY_MS = 1000, RETRIES = 8, CLOSE_MS = 2000;
 constexpr uint8_t FIN = 0x01, SYN = 0x02, RST = 0x04, PSH = 0x08, ACK = 0x10;
 
-enum TCP_STATE : uint8_t { TcpFree, TcpSynReceived, TcpEstablished };
+enum TCP_STATE : uint8_t { TcpFree, TcpSynReceived, TcpEstablished, TcpSynSent };
 
 struct NETP_CONNECTION {
     TCP_STATE State;
@@ -32,8 +34,10 @@ struct NETP_CONNECTION {
     bool PeerFin;     // the peer's FIN has arrived
     bool AckDue;      // data or a FIN arrived since our last segment: PollTcp acknowledges it
     uint8_t Generation; // part of the id: a new connection in this slot gets a new one
+    bool MacKnown;      // PeerMac holds the next hop's address (a client connection may still be waiting for ARP)
     uint8_t PeerMac[6], PeerIp[4];
     uint16_t PeerPort, PeerMss;
+    uint16_t LocalPort; // Settings.TcpPort for a server connection, an ephemeral port for a client one
     uint32_t SndUna, SndNxt; // the oldest unacknowledged and the next sequence number we send
     uint32_t SndWindow;      // the peer's window
     uint32_t RcvNxt;         // the next sequence number we expect
@@ -42,11 +46,13 @@ struct NETP_CONNECTION {
     uint32_t RxStart, RxCount;
     uint8_t *Tx;            // Settings.TcpSendSize bytes: from SndUna on, sent or not (TxCount bytes)
     uint32_t TxCount;
-    uint32_t SentMs, Retries; // the oldest unacknowledged data's last sending, and how often it went again
+    uint32_t SentMs;   // the oldest unacknowledged data's last sending
+    uint16_t Retries;  // how often it went again
     uint32_t HeardMs, FinAckedMs;
 };
 
 static NETP_CONNECTION *Connections; // Settings.TcpConnections of them, an array in Settings.Tcp
+static uint16_t NextLocalPort;       // the next ephemeral port to try (49152..65535)
 
 // --- Connections and ids
 
@@ -119,13 +125,13 @@ void StopTcp() {
 // --- Segments out
 
 // One segment with Flags, sequence number Seq and Length bytes of Data, to the connection's peer (or, for a reset of an unknown connection, to the given peer).
-static void SendSegment(const uint8_t *Mac, const uint8_t *Ip, uint16_t PeerPort, uint32_t Seq, uint32_t Ack, uint8_t Flags, uint32_t Window,
+static void SendSegment(const uint8_t *Mac, const uint8_t *Ip, uint16_t LocalPort, uint16_t PeerPort, uint32_t Seq, uint32_t Ack, uint8_t Flags, uint32_t Window,
                         const uint8_t *Data, uint32_t Length) {
     uint8_t *t = IpPayload();
     if (!t)
         return; // the card is busy: the retransmission timer sends it again
     uint32_t header = (Flags & SYN) ? 24 : 20; // a SYN carries our MSS
-    StoreBigEndian16(t, Settings.TcpPort);
+    StoreBigEndian16(t, LocalPort);
     StoreBigEndian16(t + 2, PeerPort);
     StoreBigEndian32(t + 4, Seq);
     StoreBigEndian32(t + 8, Ack);
@@ -155,7 +161,9 @@ static void SendSegment(const uint8_t *Mac, const uint8_t *Ip, uint16_t PeerPort
 static void SendOnConnection(NETP_CONNECTION *c, uint32_t Seq, uint8_t Flags, const uint8_t *Data, uint32_t Length) {
     c->Advertised = ReceiveWindow(c);
     c->AckDue = false; // every segment carries our ACK
-    SendSegment(c->PeerMac, c->PeerIp, c->PeerPort, Seq, c->RcvNxt, Flags, c->Advertised, Data, Length);
+    if (!c->MacKnown) // a client connection still waiting for ARP: nothing can go out yet
+        return;
+    SendSegment(c->PeerMac, c->PeerIp, c->LocalPort, c->PeerPort, Seq, c->RcvNxt, Flags, c->Advertised, Data, Length);
 }
 
 static void SendAck(NETP_CONNECTION *c) {
@@ -197,6 +205,46 @@ static void TransmitConnection(NETP_CONNECTION *c) {
 
 // --- Segments in
 
+// The MSS option of a SYN, else 536 (the default without it).
+static uint16_t PeerMssOf(const uint8_t *t, uint32_t HeaderLength) {
+    uint16_t mss = 536;
+    for (uint32_t i = 20; i + 1 < HeaderLength;) {
+        uint8_t kind = t[i];
+        if (kind == 0)
+            break;
+        if (kind == 1) {
+            i++;
+            continue;
+        }
+        if (kind == 2 && t[i + 1] == 4 && i + 4 <= HeaderLength)
+            mss = LoadBigEndian16(t + i + 2);
+        i += t[i + 1] ? t[i + 1] : 1;
+    }
+    return mss ? mss : 536;
+}
+
+// A segment for a client connection in SYN_SENT: a SYN|ACK for our SYN establishes it, a reset for it refuses it, anything else is ignored.
+static void SynSentReceived(NETP_CONNECTION *c, const uint8_t *t, uint32_t HeaderLength) {
+    uint8_t flags = t[13];
+    uint32_t seq = LoadBigEndian32(t + 4), ack = LoadBigEndian32(t + 8);
+    bool ours = (flags & ACK) && ack == c->SndUna + 1;
+    if (flags & RST) {
+        if (ours)
+            FreeConnection(c); // refused: IsTcpOpen turns false
+        return;
+    }
+    if (!(flags & SYN) || !ours)
+        return;
+    c->State = TcpEstablished;
+    c->SndUna = c->SndNxt = ack;
+    c->RcvNxt = seq + 1;
+    c->SndWindow = LoadBigEndian16(t + 14);
+    c->PeerMss = PeerMssOf(t, HeaderLength);
+    c->Retries = 0;
+    c->SentMs = Settings.Milliseconds();
+    SendAck(c);
+}
+
 // A segment for a connection we do not have: a SYN opens one, anything but a reset is answered with a reset.
 static void NewConnection(const uint8_t *Mac, const uint8_t *Ip, const uint8_t *t, uint32_t Length, uint32_t HeaderLength) {
     uint8_t flags = t[13];
@@ -209,9 +257,14 @@ static void NewConnection(const uint8_t *Mac, const uint8_t *Ip, const uint8_t *
         if (Connections[i].State == TcpFree)
             c = &Connections[i];
     }
+    uint32_t idle = 0;
+    for (uint32_t i = 0; i < Settings.TcpConnections; i++)
+        idle += Connections[i].State == TcpFree;
+    if (idle <= Settings.TcpClientSlots) // the last free connections are kept for ConnectTcp
+        c = nullptr;
     if (!(flags & SYN) || (flags & ACK) || !c || LoadBigEndian16(t + 2) != Settings.TcpPort) {
         uint32_t ack = (flags & ACK) ? LoadBigEndian32(t + 8) : 0;
-        SendSegment(Mac, Ip, port, ack, seq + Length - HeaderLength + ((flags & SYN) ? 1 : 0), RST | ACK, 0, nullptr, 0);
+        SendSegment(Mac, Ip, LoadBigEndian16(t + 2), port, ack, seq + Length - HeaderLength + ((flags & SYN) ? 1 : 0), RST | ACK, 0, nullptr, 0);
         return;
     }
     uint8_t generation = c->Generation;
@@ -221,22 +274,12 @@ static void NewConnection(const uint8_t *Mac, const uint8_t *Ip, const uint8_t *
     c->Rx = rx;
     c->Tx = tx;
     c->State = TcpSynReceived;
+    c->MacKnown = true;
+    c->LocalPort = Settings.TcpPort;
     memcpy(c->PeerMac, Mac, 6);
     memcpy(c->PeerIp, Ip, 4);
     c->PeerPort = port;
-    c->PeerMss = 536; // the default without the option
-    for (uint32_t i = 20; i + 1 < HeaderLength;) { // options: MSS
-        uint8_t kind = t[i];
-        if (kind == 0)
-            break;
-        if (kind == 1) {
-            i++;
-            continue;
-        }
-        if (kind == 2 && t[i + 1] == 4 && i + 4 <= HeaderLength)
-            c->PeerMss = LoadBigEndian16(t + i + 2);
-        i += t[i + 1] ? t[i + 1] : 1;
-    }
+    c->PeerMss = PeerMssOf(t, HeaderLength);
     c->RcvNxt = seq + 1;
     c->SndUna = c->SndNxt = Settings.Milliseconds() * 2654435761u; // the initial sequence number
     c->SndWindow = LoadBigEndian16(t + 14);
@@ -281,18 +324,20 @@ void TcpReceived(const uint8_t *SourceMac, const uint8_t *SourceIp, const uint8_
     StoreBigEndian16(pseudo + 10, (uint16_t)Length);
     if (headerLength < 20 || headerLength > Length || FoldChecksum(Checksum(t, Length, Checksum(pseudo, 12, 0))))
         return;
-    uint16_t port = LoadBigEndian16(t);
+    uint16_t port = LoadBigEndian16(t), local = LoadBigEndian16(t + 2);
     NETP_CONNECTION *c = nullptr;
     for (uint32_t i = 0; i < Settings.TcpConnections && !c; i++) {
         NETP_CONNECTION *k = &Connections[i];
-        if (k->State != TcpFree && k->PeerPort == port && memcmp(k->PeerIp, SourceIp, 4) == 0)
+        if (k->State != TcpFree && k->PeerPort == port && k->LocalPort == local && memcmp(k->PeerIp, SourceIp, 4) == 0)
             c = k;
     }
     if (!c)
         return NewConnection(SourceMac, SourceIp, t, Length, headerLength);
+    c->HeardMs = Settings.Milliseconds();
+    if (c->State == TcpSynSent)
+        return SynSentReceived(c, t, headerLength);
     uint8_t flags = t[13];
     uint32_t seq = LoadBigEndian32(t + 4), dataLength = Length - headerLength;
-    c->HeardMs = Settings.Milliseconds();
     if (flags & RST) {
         FreeConnection(c);
         return;
@@ -332,6 +377,21 @@ void PollTcp() {
         NETP_CONNECTION *c = &Connections[i];
         if (c->State == TcpFree)
             continue;
+        if (c->State == TcpSynSent) { // ARP first, then our SYN every RETRY_MS, RETRIES times
+            if (!c->MacKnown && RouteMac(c->PeerIp, c->PeerMac)) {
+                c->MacKnown = true;
+                c->SentMs = now;
+                SendOnConnection(c, c->SndUna, SYN, nullptr, 0);
+            } else if (now - c->SentMs >= RETRY_MS) {
+                if (++c->Retries > RETRIES) {
+                    FreeConnection(c); // nothing to reset: the peer never answered
+                    continue;
+                }
+                c->SentMs = now;
+                SendOnConnection(c, c->SndUna, SYN, nullptr, 0);
+            }
+            continue;
+        }
         if (Settings.TcpIdleMs && now - c->HeardMs >= Settings.TcpIdleMs) {
             ResetConnection(c);
             continue;
@@ -417,6 +477,61 @@ uint32_t SendTcp(int32_t Id, const void *Data, uint32_t Size) {
 bool TcpAllSent(int32_t Id) {
     NETP_CONNECTION *c = ConnectionOf(Id);
     return !c || c->TxCount == 0;
+}
+
+int32_t ConnectTcp(const uint8_t Ip[4], uint16_t Port) {
+    uint8_t ours[4];
+    if (!Connections || !Port || !GetIpAddress(ours))
+        return -1;
+    NETP_CONNECTION *c = nullptr;
+    uint32_t slot = 0;
+    for (uint32_t i = 0; i < Settings.TcpConnections && !c; i++) {
+        if (Connections[i].State == TcpFree) {
+            c = &Connections[i];
+            slot = i;
+        }
+    }
+    if (!c)
+        return -1;
+    uint32_t now = Settings.Milliseconds();
+    if (NextLocalPort < 49152)
+        NextLocalPort = (uint16_t)(49152 + (now * 2654435761u >> 18));
+    uint16_t local = 0;
+    for (uint32_t tries = 0; tries < 16384 && !local; tries++) { // a port no open connection to this peer uses
+        uint16_t p = NextLocalPort;
+        NextLocalPort = NextLocalPort == 65535 ? 49152 : (uint16_t)(NextLocalPort + 1);
+        bool used = p == Settings.TcpPort;
+        for (uint32_t i = 0; i < Settings.TcpConnections && !used; i++)
+            used = Connections[i].State != TcpFree && Connections[i].LocalPort == p;
+        if (!used)
+            local = p;
+    }
+    if (!local)
+        return -1;
+    uint8_t generation = c->Generation;
+    uint8_t *rx = c->Rx, *tx = c->Tx;
+    memset(c, 0, sizeof(*c));
+    c->Generation = generation;
+    c->Rx = rx;
+    c->Tx = tx;
+    c->State = TcpSynSent;
+    c->Accepted = true; // never AcceptTcp's
+    memcpy(c->PeerIp, Ip, 4);
+    c->PeerPort = Port;
+    c->LocalPort = local;
+    c->PeerMss = 536;
+    c->SndUna = c->SndNxt = now * 2654435761u ^ (uint32_t)local << 16; // the initial sequence number
+    c->SndNxt++;                                                       // our SYN
+    c->HeardMs = c->SentMs = now;
+    c->MacKnown = RouteMac(Ip, c->PeerMac);
+    if (c->MacKnown)
+        SendOnConnection(c, c->SndUna, SYN, nullptr, 0);
+    return ConnectionId(slot);
+}
+
+bool IsTcpConnected(int32_t Id) {
+    NETP_CONNECTION *c = ConnectionOf(Id);
+    return c && c->State == TcpEstablished;
 }
 
 void CloseTcp(int32_t Id) {

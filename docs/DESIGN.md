@@ -177,6 +177,52 @@ Google Drive supports individual files up to 5 TB, requires every intermediate `
   4. **Checkpoint Persistence:** When a writable local scratch path is available (e.g., `E:` or `X:`/`Y:`/`Z:` when not imaging that partition), persist `{backupFolderId, completed_chunks[], active_session_uri}` so even a power outage resumes without re-uploading finished `.oxc` volumes.
 - **Drive Restore:** Fetch `manifest.json` via `files.list` (`q="'<folderId>' in parents and trashed=false"`), then stream each `.oxc` file via `GET https://www.googleapis.com/drive/v3/files/{fileId}?alt=media` using HTTP `Range` headers for disconnect recovery.
 
+### 4.4 Device-Flow TV UX, Quota Pre-Flight & Multi-Console Checkpoints
+
+- **On-screen sign-in (640x480 framebuffer):** the OAuth 2.0 Device Flow
+  screen shows both a scannable QR code encoding
+  `https://www.google.com/device?user_code=XXXX-XXXX` and the same
+  `user_code` in large type, so sign-in works from a phone camera or by
+  typing the code on any browser. The QR encoder (`src/ui/qr.{h,c}`) is
+  freestanding, zero-allocation, byte mode / ECC level L / versions 1-4
+  (the device-flow URL is version 3, 29x29 modules), rendered with a
+  4-module quiet zone and integer module scaling.
+- **Pre-backup quota check:** before any upload starts, query
+  `GET https://www.googleapis.com/drive/v3/about?fields=storageQuota`
+  and require `remaining >= needed_bytes + margin` (overflow-safe;
+  `limit`/`usage` may arrive as JSON strings or bare integers, and a
+  missing/zero `limit` means unlimited). Failing this check aborts the
+  backup before a single byte is uploaded.
+- **Pre-restore space check:** the checkpoint `manifest.json` lists
+  per-partition `{index/label, length_bytes}` plus `total_bytes`; every
+  listed partition must exist on the target console with
+  `target.length_bytes >= required_bytes`, verified against the handoff
+  partition table before anything is written.
+- **Multi-console deduplicated Drive layout:**
+
+  ```text
+  DustyXBCloner/
+  ├── consoles/
+  │   └── <console_id>/
+  │       ├── console.json                  # non-secret metadata only
+  │       └── checkpoints/
+  │           └── <timestamp>/
+  │               └── manifest.json         # written LAST: atomic commit point
+  └── blobs/
+      └── <sha256>.oxc                      # shared, content-addressed
+  ```
+
+  `<console_id>` is a non-reversible SHA-256 hex prefix (128 bits) of a
+  domain-separated EEPROM identity input. Raw EEPROM bytes, HDD keys and
+  serials never appear in folder names, `console.json`, or any other
+  unencrypted Drive metadata, and Drive checkpoints must not carry an
+  unencrypted `eeprom.bin`. A blob whose `<sha256>.oxc` already exists
+  (non-trashed) in `blobs/` is not re-uploaded, so identical partition
+  content across consoles or checkpoints is stored once. Consoles and
+  checkpoints list newest-first. A checkpoint is only visible as
+  complete once its `manifest.json` lands, so an interrupted backup
+  never masquerades as a restorable checkpoint.
+
 ---
 
 ## 5. Backup Image Format (`oxb-v1`), Compression & Safe Restore

@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include "http_server.h"
+#include "tls_client.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -19,6 +20,12 @@ bool        dxb_net_init(const dxb_http_context_t *http_ctx);
 bool        dxb_net_poll(void);
 const char *dxb_net_status_str(void);
 const char *dxb_net_ip_str(void);
+/*
+ * Outbound TCP for dxb_tls_client_t (DNS A lookup + ConnectTcp over the same
+ * stack). Blocking in the cooperative sense: each op pumps the network until
+ * done or timed out. sock_user may be NULL (one shared client socket).
+ */
+const dxb_tls_sock_ops_t *dxb_net_tls_sock_ops(void);
 
 #ifdef __cplusplus
 }

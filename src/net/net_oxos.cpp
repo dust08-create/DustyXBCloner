@@ -1,5 +1,6 @@
 #include "net_iface.h"
 #include "http_server.h"
+#include "tls_client.h"
 #include "../boot/xbox_krnl.h"
 #include "../storage/part_reader.h"
 #include "../util/dev_log.h"
@@ -22,7 +23,9 @@ namespace {
 
 constexpr uint32_t RX_DESC_COUNT    = 64u;
 constexpr uint32_t TX_DESC_COUNT    = 32u;
-constexpr uint32_t TCP_MAX_CONNS    = 4u;
+constexpr uint32_t HTTP_MAX_CONNS   = 4u; /* inbound :80 connections served at a time */
+constexpr uint32_t TCP_CLIENT_CONNS = 2u; /* outbound (TLS) connections, kept free of the server */
+constexpr uint32_t TCP_MAX_CONNS    = HTTP_MAX_CONNS + TCP_CLIENT_CONNS;
 constexpr uint32_t TCP_RX_BUF_SIZE  = 16384u;
 constexpr uint32_t TCP_TX_BUF_SIZE  = 65536u;
 constexpr uint32_t REQ_HEAD_CAP     = 4096u;
@@ -67,7 +70,7 @@ static uint8_t *g_desc_mem    = nullptr;
 static uint8_t *g_frame_mem   = nullptr;
 static uint8_t  g_tcp_state[oxos::network::TcpMemorySize(TCP_MAX_CONNS)];
 static uint8_t  g_tcp_buffers[TCP_MAX_CONNS * (TCP_RX_BUF_SIZE + TCP_TX_BUF_SIZE)];
-static HttpConn g_conns[TCP_MAX_CONNS];
+static HttpConn g_conns[HTTP_MAX_CONNS];
 static char     g_ip_text[24] = "0.0.0.0";
 static oxos::network::NETWORK_STATE g_last_state = oxos::network::NetNoLink;
 
@@ -269,13 +272,138 @@ static void pump_conn(HttpConn *c) {
     }
 }
 
+/* --- Outbound TCP for the TLS client (dxb_tls_sock_ops_t). Cooperative: each call pumps PollNetwork()
+ * (not dxb_net_poll(), so a backup driven from an HTTP handler cannot re-enter the server) until done or timed out. */
+
+constexpr uint32_t SOCK_ADDR_WAIT_MS = 15000u; /* DHCP may still be asking */
+constexpr uint32_t SOCK_DNS_MS       = 8000u;
+constexpr uint32_t SOCK_CONNECT_MS   = 12000u;
+constexpr uint32_t SOCK_IO_MS        = 20000u; /* no progress for this long: an error */
+constexpr uint32_t SOCK_CLOSE_MS     = 2000u;
+
+struct SockState {
+    int32_t id;
+};
+
+static SockState g_sock = { -1 };
+
+static SockState *sock_of(void *user) {
+    return user != nullptr ? (SockState *)user : &g_sock;
+}
+
+static int sock_connect(void *user, const char *host, uint16_t port) {
+    SockState *s = sock_of(user);
+    s->id = -1;
+    if (!g_net_started || host == nullptr || port == 0u) {
+        return -1;
+    }
+    uint8_t ip[4];
+    uint32_t start = pm_milliseconds();
+    while (!oxos::network::GetIpAddress(ip)) {
+        if (pm_milliseconds() - start >= SOCK_ADDR_WAIT_MS) {
+            return -1;
+        }
+        oxos::network::PollNetwork();
+    }
+    start = pm_milliseconds();
+    for (;;) {
+        int32_t r = oxos::network::ResolveHost(host, ip);
+        if (r > 0) {
+            break;
+        }
+        if (r < 0 || pm_milliseconds() - start >= SOCK_DNS_MS) {
+            dxb_log_line("net: dns failed");
+            return -1;
+        }
+        oxos::network::PollNetwork();
+    }
+    int32_t id = oxos::network::ConnectTcp(ip, port);
+    if (id < 0) {
+        return -1;
+    }
+    start = pm_milliseconds();
+    while (!oxos::network::IsTcpConnected(id)) {
+        if (!oxos::network::IsTcpOpen(id) || pm_milliseconds() - start >= SOCK_CONNECT_MS) {
+            oxos::network::CloseTcp(id);
+            dxb_log_line("net: connect failed");
+            return -1;
+        }
+        oxos::network::PollNetwork();
+    }
+    s->id = id;
+    return 0;
+}
+
+static int sock_send(void *user, const uint8_t *buf, size_t len) {
+    SockState *s = sock_of(user);
+    size_t sent = 0u;
+    uint32_t last = pm_milliseconds();
+    while (sent < len) {
+        if (!oxos::network::IsTcpConnected(s->id)) {
+            return -1;
+        }
+        uint32_t n = oxos::network::SendTcp(s->id, buf + sent, (uint32_t)(len - sent));
+        if (n != 0u) {
+            sent += n;
+            last = pm_milliseconds();
+        } else if (pm_milliseconds() - last >= SOCK_IO_MS) {
+            return -1;
+        }
+        oxos::network::PollNetwork();
+    }
+    return (int)sent;
+}
+
+/* >0: bytes read; 0: the peer closed with nothing left; -1: error or time-out. */
+static int sock_recv(void *user, uint8_t *buf, size_t len) {
+    SockState *s = sock_of(user);
+    if (len == 0u) {
+        return 0;
+    }
+    uint32_t cap = len > 0x7FFFFFFFu ? 0x7FFFFFFFu : (uint32_t)len;
+    uint32_t start = pm_milliseconds();
+    for (;;) {
+        uint32_t n = oxos::network::ReceiveTcp(s->id, buf, cap);
+        if (n != 0u) {
+            return (int)n;
+        }
+        if (oxos::network::TcpPeerClosed(s->id)) {
+            return oxos::network::IsTcpOpen(s->id) ? 0 : -1;
+        }
+        if (pm_milliseconds() - start >= SOCK_IO_MS) {
+            return -1;
+        }
+        oxos::network::PollNetwork();
+    }
+}
+
+static void sock_close(void *user) {
+    SockState *s = sock_of(user);
+    if (s->id < 0) {
+        return;
+    }
+    oxos::network::CloseTcp(s->id);
+    uint32_t start = pm_milliseconds();
+    while (oxos::network::IsTcpOpen(s->id) && pm_milliseconds() - start < SOCK_CLOSE_MS) {
+        oxos::network::PollNetwork();
+    }
+    s->id = -1;
+}
+
+static const dxb_tls_sock_ops_t g_sock_ops = { sock_connect, sock_send, sock_recv, sock_close };
+
 } // namespace
 
 extern "C" {
 
+const dxb_tls_sock_ops_t *dxb_net_tls_sock_ops(void) {
+    return &g_sock_ops;
+}
+
+
 bool dxb_net_init(const dxb_http_context_t *http_ctx) {
     g_http_ctx = http_ctx;
-    for (uint32_t i = 0; i < TCP_MAX_CONNS; i++) {
+    for (uint32_t i = 0; i < HTTP_MAX_CONNS; i++) {
         reset_conn(&g_conns[i]);
     }
 
@@ -321,6 +449,11 @@ bool dxb_net_init(const dxb_http_context_t *http_ctx) {
     cfg.TcpReceiveSize      = TCP_RX_BUF_SIZE;
     cfg.TcpSendSize         = TCP_TX_BUF_SIZE;
     cfg.TcpIdleMs           = 30000u;
+    cfg.TcpClientSlots      = TCP_CLIENT_CONNS;
+    /* Fallback route for the fixed address (192.168.1.99/24): DHCP's options 1, 3 and 6 replace it on a lease. */
+    cfg.FixedMask[0] = 255u; cfg.FixedMask[1] = 255u; cfg.FixedMask[2] = 255u; cfg.FixedMask[3] = 0u;
+    cfg.FixedGateway[0] = 192u; cfg.FixedGateway[1] = 168u; cfg.FixedGateway[2] = 1u; cfg.FixedGateway[3] = 1u;
+    cfg.FixedDns[0] = 192u; cfg.FixedDns[1] = 168u; cfg.FixedDns[2] = 1u; cfg.FixedDns[3] = 1u;
 #if defined(CLONER_DEV) && CLONER_DEV
     dxb_dev_init(http_ctx != nullptr ? http_ctx->handoff : nullptr,
                  dxb_net_ip_str, pm_milliseconds, nullptr);
@@ -360,7 +493,7 @@ bool dxb_net_poll(void) {
             break;
         }
         bool placed = false;
-        for (uint32_t i = 0; i < TCP_MAX_CONNS; i++) {
+        for (uint32_t i = 0; i < HTTP_MAX_CONNS; i++) {
             if (g_conns[i].phase == CONN_IDLE) {
                 reset_conn(&g_conns[i]);
                 g_conns[i].phase  = CONN_READ_HEAD;
@@ -374,7 +507,7 @@ bool dxb_net_poll(void) {
         }
     }
 
-    for (uint32_t i = 0; i < TCP_MAX_CONNS; i++) {
+    for (uint32_t i = 0; i < HTTP_MAX_CONNS; i++) {
         pump_conn(&g_conns[i]);
     }
 

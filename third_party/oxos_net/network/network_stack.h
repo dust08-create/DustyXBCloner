@@ -44,6 +44,12 @@ struct NETWORK_SETTINGS {
     // length, 0 for none; the answer goes back to the sender's address and port (oxos_gdb's discovery, spec/oxos_internal/52 §4.5). Null: no queries.
     uint16_t QueryPort;
     uint32_t (*AnswerQuery)(const uint8_t *Query, uint32_t Length, uint8_t *Answer, uint32_t Size);
+    // Outbound client support (ARP resolver, DNS, ConnectTcp). The fixed route is used with FixedIp or KnownIp; DHCP's options 1, 3 and 6 replace it on a
+    // lease. All zeros: every destination is treated as on the local link (no gateway) and no DNS server is known.
+    uint8_t FixedMask[4];         // subnet mask
+    uint8_t FixedGateway[4];      // default gateway
+    uint8_t FixedDns[4];          // DNS server
+    uint32_t TcpClientSlots;      // connections kept for ConnectTcp: a peer's SYN never takes the last TcpClientSlots free ones
 };
 
 // The bytes NETWORK_SETTINGS::Tcp needs for Connections connections: TCP_CONNECTION_SIZE each, a fixed size so callers can keep them in a structure of
@@ -59,6 +65,16 @@ bool PollNetwork();                                  // received frames, retrans
 NETWORK_STATE NetworkState();
 void IpAddressText(char *Text, size_t Size); // "192.168.1.91" ("" without an address)
 bool GetIpAddress(uint8_t Ip[4]);            // the address, when there is one
+// The route in use (DHCP's options 1, 3 and 6, or NETWORK_SETTINGS' fixed ones); false without an address. Any of the three may be all zeros.
+bool GetRoute(uint8_t Mask[4], uint8_t Gateway[4], uint8_t Dns[4]);
+
+// --- DNS (ip.cpp): an A-record resolver over UDP :53 to the route's DNS server, polled. One query at a time, 4 names cached for their TTL.
+// 1: Ip holds the address (a dotted quad answers at once); 0: still asking (call again after PollNetwork); -1: failed (no server, NXDOMAIN, time-out).
+int32_t ResolveHost(const char *Host, uint8_t Ip[4]);
+// The codec, separate so host tests can reach it. DnsBuildQuery: a recursive A/IN query for Host with Id, its length (0 if Host is invalid or Size small).
+uint32_t DnsBuildQuery(uint8_t *Out, uint32_t Size, uint16_t Id, const char *Host);
+// The first A record in the answer section of a response with Id (CNAMEs before it in the same response are followed by taking it); false otherwise.
+bool DnsParseResponse(const uint8_t *Message, uint32_t Length, uint16_t Id, uint8_t Ip[4], uint32_t *Ttl);
 
 // --- Frames of a title sharing the card (NETWORK_SETTINGS::TitleFrame)
 
@@ -82,5 +98,9 @@ bool GetTcpPeerAddress(int32_t Id, uint8_t Ip[4]);          // the peer's addres
 uint32_t SendTcp(int32_t Id, const void *Data, uint32_t Size); // bytes queued (fewer while the send buffer is full)
 bool TcpAllSent(int32_t Id);                                // everything queued has been acknowledged
 void CloseTcp(int32_t Id);                                  // FIN after the queued data; the connection then ends
+// A client connection to Ip:Port from a fresh ephemeral port: SYN (with our MSS) once the next hop's MAC is known, sent again every second, 8 times at most.
+// The id is never returned by AcceptTcp. -1: no address yet, or no free connection.
+int32_t ConnectTcp(const uint8_t Ip[4], uint16_t Port);
+bool IsTcpConnected(int32_t Id);                            // the handshake finished (established); IsTcpOpen turns false if it failed
 
 } // namespace oxos::network

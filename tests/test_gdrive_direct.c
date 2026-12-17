@@ -5,6 +5,8 @@
 
 #include "net/tls_client.h"
 #include "net/gdrive_client.h"
+#include "ui/qr.h"
+#include "ui/fb_ui.h"
 
 /* -------------------------------------------------------------------------
  * Mock HTTPS transport for OAuth2 Device Flow & Google Drive v3 tests
@@ -16,12 +18,17 @@ typedef struct {
     int  resume_empty_range;
     char last_method[16];
     char last_host[128];
-    char last_path[256];
+    char last_path[1024];
     char last_content_range[128];
     char last_range_hdr[64];
     char last_bearer[128];
     char last_body[1024];
     size_t last_body_len;
+    const char *quota_json;
+    const char *list_json;
+    int blob_exists;
+    int generic_folder_exists;
+    int create_count;
 } mock_https_t;
 
 static void copy_str(char *dst, size_t cap, const char *src) {
@@ -122,6 +129,50 @@ static int mock_https_request(void *user, const dxb_https_req_t *req, dxb_https_
         }
     }
 
+
+    /* Drive storage quota */
+    if (strcmp(req->host, "www.googleapis.com") == 0 &&
+        strcmp(req->path, "/drive/v3/about?fields=storageQuota") == 0 &&
+        strcmp(req->method, "GET") == 0) {
+        resp->status_code = 200;
+        set_resp_body(resp, m->quota_json ? m->quota_json
+                                          : "{\"storageQuota\":{\"usage\":\"0\"}}");
+        return 0;
+    }
+
+    /* Drive children listing (newest-first requested) */
+    if (strcmp(req->host, "www.googleapis.com") == 0 &&
+        strstr(req->path, "orderBy=modifiedTime") != NULL &&
+        strcmp(req->method, "GET") == 0) {
+        resp->status_code = 200;
+        set_resp_body(resp, m->list_json ? m->list_json : "{\"files\":[]}");
+        return 0;
+    }
+
+    /* Content-addressed blob lookup (name=<sha256>.oxc, URL-encoded) */
+    if (strcmp(req->host, "www.googleapis.com") == 0 &&
+        strstr(req->path, ".oxc") != NULL && strcmp(req->method, "GET") == 0) {
+        resp->status_code = 200;
+        set_resp_body(resp, m->blob_exists
+            ? "{\"files\":[{\"id\":\"blob_existing_7\",\"name\":\"blob.oxc\"}]}"
+            : "{\"files\":[]}");
+        return 0;
+    }
+
+    /* Generic folder search (consoles/<id>/checkpoints/<ts>/blobs);
+     * the root-folder search below names DustyXBCloner explicitly. */
+    if (strcmp(req->host, "www.googleapis.com") == 0 &&
+        strncmp(req->path, "/drive/v3/files?", 16) == 0 &&
+        strstr(req->path, "q=") != NULL &&
+        strstr(req->path, "DustyXBCloner") == NULL &&
+        strcmp(req->method, "GET") == 0) {
+        resp->status_code = 200;
+        set_resp_body(resp, m->generic_folder_exists
+            ? "{\"files\":[{\"id\":\"folder_generic_1\",\"name\":\"generic\"}]}"
+            : "{\"files\":[]}");
+        return 0;
+    }
+
     /* Drive root folder lookup */
     if (strcmp(req->host, "www.googleapis.com") == 0 &&
         strncmp(req->path, "/drive/v3/files?", 16) == 0 && strstr(req->path, "q=") != NULL &&
@@ -139,10 +190,16 @@ static int mock_https_request(void *user, const dxb_https_req_t *req, dxb_https_
     if (strcmp(req->host, "www.googleapis.com") == 0 &&
         strncmp(req->path, "/drive/v3/files", 15) == 0 &&
         strcmp(req->method, "POST") == 0) {
-        assert(strstr(m->last_body, "DustyXBCloner") != NULL);
         assert(strstr(m->last_body, "application/vnd.google-apps.folder") != NULL);
         resp->status_code = 200;
-        set_resp_body(resp, "{\"id\":\"folder_created_42\"}");
+        if (strstr(m->last_body, "DustyXBCloner") != NULL) {
+            set_resp_body(resp, "{\"id\":\"folder_created_42\"}");
+        } else {
+            char created[64];
+            snprintf(created, sizeof(created),
+                     "{\"id\":\"folder_created_%d\"}", ++m->create_count);
+            set_resp_body(resp, created);
+        }
         return 0;
     }
 
@@ -150,7 +207,9 @@ static int mock_https_request(void *user, const dxb_https_req_t *req, dxb_https_
     if (strcmp(req->host, "www.googleapis.com") == 0 &&
         strcmp(req->path, "/upload/drive/v3/files?uploadType=resumable") == 0 &&
         strcmp(req->method, "POST") == 0) {
-        assert(strstr(m->last_body, "xbox_backup.oxb") != NULL);
+        assert(strstr(m->last_body, "xbox_backup.oxb") != NULL ||
+               strstr(m->last_body, "console.json") != NULL ||
+               strstr(m->last_body, ".oxc") != NULL);
         resp->status_code = 200;
         copy_str(resp->location, sizeof(resp->location),
                  "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=sess_777");
@@ -180,6 +239,16 @@ static int mock_https_request(void *user, const dxb_https_req_t *req, dxb_https_
             set_resp_body(resp, "{\"id\":\"file_xbox_backup_01\"}");
             return 0;
         }
+    }
+
+
+    /* Generic small-file final chunk PUT (console.json / blob) */
+    if (strcmp(req->host, "www.googleapis.com") == 0 &&
+        strcmp(req->path, "/upload/drive/v3/files?uploadType=resumable&upload_id=sess_777") == 0 &&
+        strcmp(req->method, "PUT") == 0) {
+        resp->status_code = 200;
+        set_resp_body(resp, "{\"id\":\"file_generic_01\"}");
+        return 0;
     }
 
     /* Drive range download */
@@ -477,11 +546,275 @@ static void test_tls_client_and_https_over_tls(void) {
     assert(memcmp(resp.body, "{\"ok\":true}", 11) == 0);
 }
 
+static void test_qr_encoder_and_framebuffer(void) {
+    dxb_qr_t qr;
+    /* Version selection by byte capacity (17/32/53/78 at ECC-L). */
+    assert(dxb_qr_encode_text("HELLO", &qr) == 21 && qr.version == 1);
+    assert(dxb_qr_encode_text("https://www.google.com/device?user_code=WDJB-MJHT",
+                              &qr) == 29 && qr.version == 3);
+    char payload[96];
+    memset(payload, 'x', 78);
+    payload[78] = '\0';
+    assert(dxb_qr_encode_text(payload, &qr) == 33 && qr.version == 4);
+    memset(payload, 'x', 79);
+    payload[79] = '\0';
+    assert(dxb_qr_encode_text(payload, &qr) == 0);
+    assert(dxb_qr_encode_text(NULL, &qr) == 0);
+
+    /* Structural modules of the version 3 device-flow code. */
+    assert(dxb_qr_encode_text("https://www.google.com/device?user_code=WDJB-MJHT",
+                              &qr) == 29);
+    assert(qr.mask <= 7);
+    /* Finder patterns: dark ring corners, light ring, dark core. */
+    assert(dxb_qr_module(&qr, 0, 0) && dxb_qr_module(&qr, 6, 0));
+    assert(!dxb_qr_module(&qr, 1, 1) && dxb_qr_module(&qr, 3, 3));
+    assert(dxb_qr_module(&qr, 28, 0) && dxb_qr_module(&qr, 0, 28));
+    assert(!dxb_qr_module(&qr, 7, 0) && !dxb_qr_module(&qr, 0, 7));
+    /* Timing patterns alternate, starting and ending dark. */
+    assert(dxb_qr_module(&qr, 8, 6) && !dxb_qr_module(&qr, 9, 6));
+    assert(dxb_qr_module(&qr, 6, 8) && !dxb_qr_module(&qr, 6, 9));
+    /* Alignment pattern centred at (22,22) in version 3. */
+    assert(dxb_qr_module(&qr, 22, 22) && !dxb_qr_module(&qr, 21, 22));
+    assert(dxb_qr_module(&qr, 20, 20) && dxb_qr_module(&qr, 24, 24));
+    /* Dark module. */
+    assert(dxb_qr_module(&qr, 8, 29 - 8));
+    /* Format information: BCH(15,5) over (ECC-L=01 || mask), XOR 0x5412. */
+    static const int fmt_x[15] = {8, 8, 8, 8, 8, 8, 8, 8, 7, 5, 4, 3, 2, 1, 0};
+    static const int fmt_y[15] = {0, 1, 2, 3, 4, 5, 7, 8, 8, 8, 8, 8, 8, 8, 8};
+    uint32_t fmt = 0;
+    for (int i = 0; i < 15; i++) {
+        fmt |= (uint32_t)dxb_qr_module(&qr, fmt_x[i], fmt_y[i]) << i;
+    }
+    uint32_t unmasked = fmt ^ 0x5412u;
+    assert((unmasked >> 10) == ((1u << 3) | qr.mask));
+    uint32_t rem = unmasked >> 10;
+    for (int i = 0; i < 10; i++) {
+        rem = (rem << 1) ^ ((rem >> 9) * 0x537u);
+    }
+    assert((rem & 0x3FFu) == (unmasked & 0x3FFu));
+
+    /* Framebuffer rendering: quiet zone, scaling, fit check. */
+    static uint32_t pixels[640 * 480];
+    dxb_fb_t fb;
+    dxb_fb_init(&fb, pixels, 640, 480, 640 * 4);
+    dxb_fb_clear(&fb, 0xFF000000u);
+    assert(dxb_fb_draw_qr(&fb, &qr, 10, 10, 4, 0xFF000000u, 0xFFFFFFFFu));
+    assert(pixels[10 * 640 + 10] == 0xFFFFFFFFu);          /* quiet zone */
+    assert(pixels[(10 + 16) * 640 + (10 + 16)] == 0xFF000000u); /* finder */
+    assert(!dxb_fb_draw_qr(&fb, &qr, 600, 10, 4, 0, 0xFFFFFFFFu));
+    assert(!dxb_fb_draw_qr(&fb, &qr, 10, 10, 0, 0, 0xFFFFFFFFu));
+
+    assert(dxb_ui_render_gdrive_auth(&fb, "WDJB-MJHT",
+                                     "https://www.google.com/device"));
+    int dark = 0, light = 0;
+    for (size_t i = 0; i < 640u * 480u; i++) {
+        if (pixels[i] == 0xFF000000u) dark++;
+        if (pixels[i] == 0xFFFFFFFFu) light++;
+    }
+    assert(dark > 1000 && light > 1000);
+    assert(!dxb_ui_render_gdrive_auth(&fb, "", NULL));
+}
+
+static void make_handoff(oxos_handoff_block_t *h) {
+    memset(h, 0, sizeof(*h));
+    struct { uint32_t idx; uint64_t len; } parts[] = {
+        {1, 5000000000ULL}, {2, 500000000ULL}, {6, 100000000000ULL},
+    };
+    for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
+        h->partitions[i].partition_index = parts[i].idx;
+        h->partitions[i].flags = OXOS_PART_FLAG_PRESENT | OXOS_PART_FLAG_READABLE;
+        h->partitions[i].length_bytes = parts[i].len;
+    }
+}
+
+static void test_quota_and_restore_space(void) {
+    dxb_gdrive_quota_t q;
+    const char *str_quota =
+        "{\"storageQuota\":{\"limit\":\"16106127360\",\"usage\":\"1073741824\"}}";
+    assert(dxb_gdrive_parse_quota(str_quota, strlen(str_quota),
+                                  1000000000ULL, 1000000ULL, &q) == DXB_GDRIVE_OK);
+    assert(!q.unlimited && q.limit == 16106127360ULL);
+    assert(q.remaining == 16106127360ULL - 1073741824ULL);
+    assert(dxb_gdrive_parse_quota(str_quota, strlen(str_quota),
+                                  q.remaining, 1, &q) == DXB_GDRIVE_ERR_QUOTA);
+    assert(dxb_gdrive_parse_quota(str_quota, strlen(str_quota),
+                                  UINT64_MAX, 1, &q) == DXB_GDRIVE_ERR_QUOTA);
+
+    const char *int_quota = "{\"storageQuota\":{\"limit\":1000,\"usage\":1000}}";
+    assert(dxb_gdrive_parse_quota(int_quota, strlen(int_quota), 1, 0, &q) ==
+           DXB_GDRIVE_ERR_QUOTA);
+    assert(q.remaining == 0);
+    const char *unlimited = "{\"storageQuota\":{\"usage\":\"42\"}}";
+    assert(dxb_gdrive_parse_quota(unlimited, strlen(unlimited),
+                                  UINT64_MAX, 0, &q) == DXB_GDRIVE_OK);
+    assert(q.unlimited && q.usage == 42);
+    const char *zero_limit = "{\"storageQuota\":{\"limit\":\"0\",\"usage\":\"42\"}}";
+    assert(dxb_gdrive_parse_quota(zero_limit, strlen(zero_limit), 1, 0, &q) ==
+           DXB_GDRIVE_OK && q.unlimited);
+    assert(dxb_gdrive_parse_quota("{}", 2, 1, 0, &q) == DXB_GDRIVE_ERR_PARSE);
+    const char *overflow =
+        "{\"storageQuota\":{\"limit\":\"99999999999999999999\",\"usage\":\"0\"}}";
+    assert(dxb_gdrive_parse_quota(overflow, strlen(overflow), 1, 0, &q) ==
+           DXB_GDRIVE_ERR_PARSE);
+
+    /* Network path through the mock transport. */
+    mock_https_t mock;
+    memset(&mock, 0, sizeof(mock));
+    mock.quota_json = str_quota;
+    dxb_https_ops_t ops = { .request = mock_https_request };
+    dxb_gdrive_client_t gd;
+    dxb_gdrive_init(&gd, &ops, &mock, "test-client-id", NULL);
+    copy_str(gd.oauth.access_token, sizeof(gd.oauth.access_token), "ya29.test");
+    assert(dxb_gdrive_check_quota(&gd, 1000, 1000, &q) == DXB_GDRIVE_OK);
+    assert(strcmp(mock.last_path, "/drive/v3/about?fields=storageQuota") == 0);
+
+    /* Restore-space checks against a synthetic handoff. */
+    oxos_handoff_block_t h;
+    make_handoff(&h);
+    const char *ok_manifest =
+        "{\"partitions\":[{\"index\":2,\"label\":\"C\",\"length_bytes\":400000000},"
+        "{\"label\":\"E:\",\"length_bytes\":\"4000000000\"},"
+        "{\"index\":6,\"label\":\"Partition6\",\"length_bytes\":90000000000}],"
+        "\"total_bytes\":94400000000}";
+    assert(dxb_gdrive_check_restore_space(ok_manifest, strlen(ok_manifest), &h) ==
+           DXB_GDRIVE_OK);
+    const char *too_big =
+        "{\"partitions\":[{\"index\":2,\"length_bytes\":500000001}]}";
+    assert(dxb_gdrive_check_restore_space(too_big, strlen(too_big), &h) ==
+           DXB_GDRIVE_ERR_SPACE);
+    const char *missing =
+        "{\"partitions\":[{\"index\":7,\"label\":\"G\",\"length_bytes\":1}]}";
+    assert(dxb_gdrive_check_restore_space(missing, strlen(missing), &h) ==
+           DXB_GDRIVE_ERR_SPACE);
+    const char *mismatch =
+        "{\"partitions\":[{\"index\":2,\"label\":\"E\",\"length_bytes\":1}]}";
+    assert(dxb_gdrive_check_restore_space(mismatch, strlen(mismatch), &h) ==
+           DXB_GDRIVE_ERR_PARSE);
+    const char *dup =
+        "{\"partitions\":[{\"index\":2,\"length_bytes\":1},"
+        "{\"index\":2,\"length_bytes\":1}]}";
+    assert(dxb_gdrive_check_restore_space(dup, strlen(dup), &h) ==
+           DXB_GDRIVE_ERR_PARSE);
+    const char *bad_total =
+        "{\"partitions\":[{\"index\":2,\"length_bytes\":400000000}],"
+        "\"total_bytes\":600000000}";
+    assert(dxb_gdrive_check_restore_space(bad_total, strlen(bad_total), &h) ==
+           DXB_GDRIVE_ERR_SPACE);
+    assert(dxb_gdrive_check_restore_space("{\"partitions\":[]}", 17, &h) ==
+           DXB_GDRIVE_ERR_PARSE);
+    /* Unreadable target fails closed. */
+    h.partitions[1].flags &= ~OXOS_PART_FLAG_READABLE;
+    const char *small = "{\"partitions\":[{\"index\":2,\"length_bytes\":1}]}";
+    assert(dxb_gdrive_check_restore_space(small, strlen(small), &h) ==
+           DXB_GDRIVE_ERR_SPACE);
+}
+
+static void test_console_layout_and_dedup(void) {
+    /* console_id: deterministic, non-reversible-looking, no raw bytes. */
+    uint8_t eeprom[256];
+    memset(eeprom, 0xA5, sizeof(eeprom));
+    memcpy(eeprom, "SYNTHETIC-SERIAL-0001", 21);
+    char id1[DXB_GDRIVE_CONSOLE_ID_MAX], id2[DXB_GDRIVE_CONSOLE_ID_MAX];
+    assert(dxb_gdrive_console_id(eeprom, sizeof(eeprom), id1, sizeof(id1)));
+    assert(dxb_gdrive_console_id(eeprom, sizeof(eeprom), id2, sizeof(id2)));
+    assert(strcmp(id1, id2) == 0 && strlen(id1) == 32);
+    assert(strstr(id1, "SYNTHETIC") == NULL);
+    eeprom[100] ^= 0xFF;
+    assert(dxb_gdrive_console_id(eeprom, sizeof(eeprom), id2, sizeof(id2)));
+    assert(strcmp(id1, id2) != 0);
+    assert(!dxb_gdrive_console_id(eeprom, 0, id2, sizeof(id2)));
+
+    oxos_handoff_block_t h;
+    make_handoff(&h);
+    char json[1024];
+    size_t n = dxb_gdrive_format_console_json(json, sizeof(json), id1, 64,
+                                              "1.0.5838.1", &h);
+    assert(n > 0 && strstr(json, id1) != NULL);
+    assert(strstr(json, "\"ram_mb\":64") != NULL);
+    assert(strstr(json, "\"label\":\"C\"") != NULL);
+    assert(strstr(json, "SYNTHETIC") == NULL);
+    assert(dxb_gdrive_format_console_json(json, sizeof(json), "not-hex!",
+                                          64, NULL, &h) == 0);
+
+    char blob[DXB_GDRIVE_BLOB_NAME_MAX];
+    const char *sha =
+        "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789";
+    assert(dxb_gdrive_blob_name(sha, blob, sizeof(blob)));
+    assert(strcmp(blob,
+                  "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789.oxc") == 0);
+    assert(!dxb_gdrive_blob_name("abcd", blob, sizeof(blob)));
+
+    mock_https_t mock;
+    memset(&mock, 0, sizeof(mock));
+    dxb_https_ops_t ops = { .request = mock_https_request };
+    dxb_gdrive_client_t gd;
+    dxb_gdrive_init(&gd, &ops, &mock, "test-client-id", NULL);
+    copy_str(gd.oauth.access_token, sizeof(gd.oauth.access_token), "ya29.test");
+    copy_str(gd.root_folder_id, sizeof(gd.root_folder_id), "root_folder_1");
+
+    /* Layout: consoles/<id>/checkpoints/<ts>/ plus blobs/, all created. */
+    dxb_gdrive_layout_t layout;
+    assert(dxb_gdrive_ensure_console_layout(&gd, id1, "20261217T162147Z",
+                                            &layout) == DXB_GDRIVE_OK);
+    assert(mock.create_count == 5);
+    assert(strcmp(layout.consoles_id, layout.blobs_id) != 0);
+    assert(strcmp(layout.checkpoint_id, layout.checkpoints_id) != 0);
+    assert(dxb_gdrive_ensure_console_layout(&gd, "zz", "20261217T162147Z",
+                                            &layout) == DXB_GDRIVE_ERR_INVALID);
+    assert(dxb_gdrive_ensure_console_layout(&gd, id1, "../escape",
+                                            &layout) == DXB_GDRIVE_ERR_INVALID);
+
+    /* Dedup: existing blob skips the upload entirely. */
+    char found_id[DXB_GDRIVE_ID_MAX];
+    bool found = false, skipped = false;
+    mock.blob_exists = 1;
+    assert(dxb_gdrive_find_blob(&gd, layout.blobs_id, sha, found_id,
+                                sizeof(found_id), &found) == DXB_GDRIVE_OK);
+    assert(found && strcmp(found_id, "blob_existing_7") == 0);
+    int calls_before = mock.call_count;
+    const uint8_t blob_data[] = {1, 2, 3, 4};
+    assert(dxb_gdrive_upload_blob_if_missing(&gd, layout.blobs_id, sha,
+                                             blob_data, sizeof(blob_data),
+                                             &skipped) == DXB_GDRIVE_OK);
+    assert(skipped && mock.call_count == calls_before + 1); /* lookup only */
+
+    mock.blob_exists = 0;
+    assert(dxb_gdrive_find_blob(&gd, layout.blobs_id, sha, found_id,
+                                sizeof(found_id), &found) == DXB_GDRIVE_OK);
+    assert(!found);
+    assert(dxb_gdrive_upload_blob_if_missing(&gd, layout.blobs_id, sha,
+                                             blob_data, sizeof(blob_data),
+                                             &skipped) == DXB_GDRIVE_OK);
+    assert(!skipped);
+
+    assert(dxb_gdrive_upload_console_json(&gd, layout.console_id_folder, id1,
+                                          64, "1.0.5838.1", &h) == DXB_GDRIVE_OK);
+    assert(strstr(mock.last_body, "console.json") == NULL); /* chunk, not meta */
+
+    /* Listing: newest-first, timestamp name breaks ties. */
+    mock.list_json =
+        "{\"files\":["
+        "{\"id\":\"a\",\"name\":\"20261215T000000Z\",\"modifiedTime\":\"2026-12-15T00:00:00.000Z\"},"
+        "{\"id\":\"b\",\"name\":\"20261217T000000Z\",\"modifiedTime\":\"2026-12-17T00:00:00.000Z\"},"
+        "{\"id\":\"c\",\"name\":\"20261216T000000Z\",\"modifiedTime\":\"2026-12-17T00:00:00.000Z\"}]}";
+    dxb_gdrive_entry_t entries[8];
+    size_t count = 0;
+    assert(dxb_gdrive_list_children(&gd, layout.checkpoints_id, entries, 8,
+                                    &count) == DXB_GDRIVE_OK);
+    assert(count == 3);
+    assert(strcmp(entries[0].id, "b") == 0);
+    assert(strcmp(entries[1].id, "c") == 0);
+    assert(strcmp(entries[2].id, "a") == 0);
+}
+
 int main(void) {
     test_oauth_device_flow_and_token_json();
     test_root_folder_lookup_and_create();
     test_resumable_upload_and_disconnect_recovery();
     test_tls_client_and_https_over_tls();
+    test_qr_encoder_and_framebuffer();
+    test_quota_and_restore_space();
+    test_console_layout_and_dedup();
     printf("PASS: all direct Google Drive & TLS unit tests passed (sizeof(dxb_tls_client_t)=%zu bytes)\n",
            sizeof(dxb_tls_client_t));
     return 0;
