@@ -1,5 +1,6 @@
 #include "http_server.h"
 #include "web_ui.h"
+#include "web_ui_sync.h"
 #include "../format/oxb_format.h"
 #include "../util/mem.h"
 
@@ -306,7 +307,7 @@ void dxb_http_route(const dxb_http_context_t *ctx,
             resp->body_len     = sb.len;
             return;
         }
-        static const char slice2[] = "{\"error\":\"not_implemented\",\"message\":\"Restore pipeline arrives in Slice 2\"}";
+        static const char slice2[] = "{\"error\":\"not_implemented\",\"message\":\"Slice 2 verify-before-write core is in src/format/oxb_sync.c; HTTP body transport wiring is pending\"}";
         dxb_strbuf_t sb;
         dxb_sb_init(&sb, scratch_buf, scratch_cap);
         dxb_sb_puts(&sb, slice2);
@@ -340,6 +341,31 @@ void dxb_http_route(const dxb_http_context_t *ctx,
         resp->body_kind    = DXB_HTTP_BODY_STATIC;
         resp->body_ptr     = (const uint8_t *)dxb_web_ui_html;
         resp->body_len     = sizeof(dxb_web_ui_html) - 1u;
+        return;
+    }
+
+    if (dxb_strcmp(req->path, "/sync") == 0) {
+        resp->status_code  = 200;
+        resp->status_text  = "OK";
+        resp->content_type = "text/html; charset=utf-8";
+        resp->body_kind    = DXB_HTTP_BODY_STATIC;
+        resp->body_ptr     = (const uint8_t *)dxb_web_ui_sync_html;
+        resp->body_len     = sizeof(dxb_web_ui_sync_html) - 1u;
+        return;
+    }
+
+    if (dxb_strcmp(req->path, "/api/v1/sync/descriptor") == 0) {
+        char scope[16];
+        extract_scope(req->query, scope, sizeof(scope));
+        size_t n = oxb_serialize_sync_descriptor_json(ctx->handoff, scope,
+                                                      scratch_buf,
+                                                      scratch_cap);
+        resp->status_code  = 200;
+        resp->status_text  = "OK";
+        resp->content_type = "application/json";
+        resp->body_kind    = DXB_HTTP_BODY_STATIC;
+        resp->body_ptr     = (const uint8_t *)scratch_buf;
+        resp->body_len     = n;
         return;
     }
 

@@ -197,7 +197,22 @@ size_t oxb_serialize_manifest_json(const oxos_handoff_block_t *handoff,
     dxb_sb_put_u64(&sb, (uint64_t)(handoff->ram_total_bytes / (1024u * 1024u)));
     dxb_sb_puts(&sb, ",\"eeprom_crc32\":\"0x");
     dxb_sb_put_hex(&sb, oxb_eeprom_crc32(handoff->eeprom), 8);
-    dxb_sb_puts(&sb, "\",\"partitions\":[");
+    /* Slice 2 incremental-sync descriptor (docs/OXB_V1_SYNC.md). The
+     * manifest is the commit point: it is written/uploaded last, after
+     * every volume and the segment table it references. */
+    dxb_sb_puts(&sb, "\",\"sync\":{\"version\":1,\"hash_alg\":\"sha256\","
+                     "\"block_bytes\":");
+    dxb_sb_put_u64(&sb, OXB_SYNC_BLOCK_BYTES);
+    dxb_sb_puts(&sb, ",\"blocks_per_segment\":");
+    dxb_sb_put_u64(&sb, OXC_BLOCKS_PER_SEGMENT);
+    dxb_sb_puts(&sb, ",\"segment_record_bytes\":");
+    dxb_sb_put_u64(&sb, OXB_SYNC_SEGMENT_RECORD_SIZE);
+    dxb_sb_puts(&sb, ",\"segment_table_file\":\"sync-segments.bin\","
+                     "\"block_table_bytes\":");
+    dxb_sb_put_u64(&sb, OXB_SYNC_BLOCK_TABLE_SIZE);
+    dxb_sb_puts(&sb, ",\"compression\":\"lz4-block\","
+                     "\"sparse_zero_skip\":true}");
+    dxb_sb_puts(&sb, ",\"partitions\":[");
 
     bool first = true;
     for (uint32_t i = 0; i < OXOS_MAX_PARTITIONS; i++) {
@@ -239,3 +254,75 @@ size_t oxb_serialize_manifest_json(const oxos_handoff_block_t *handoff,
     dxb_sb_puts(&sb, "]}");
     return sb.len;
 }
+
+size_t oxb_serialize_sync_descriptor_json(const oxos_handoff_block_t *handoff,
+                                          const char *scope,
+                                          char *out_buf,
+                                          size_t out_cap) {
+    dxb_strbuf_t sb;
+    dxb_sb_init(&sb, out_buf, out_cap);
+    if (handoff == NULL) {
+        dxb_sb_puts(&sb, "{\"error\":\"no_handoff\"}");
+        return sb.len;
+    }
+    dxb_sb_puts(&sb, "{\"format\":\"oxb-v1\",\"sync_version\":1,"
+                     "\"hash_alg\":\"sha256\",\"scope\":\"");
+    dxb_sb_put_json_escaped(&sb, scope != NULL ? scope : "C");
+    dxb_sb_puts(&sb, "\",\"block_bytes\":");
+    dxb_sb_put_u64(&sb, OXB_SYNC_BLOCK_BYTES);
+    dxb_sb_puts(&sb, ",\"segment_bytes\":");
+    dxb_sb_put_u64(&sb, OXB_SYNC_SEGMENT_BYTES);
+    dxb_sb_puts(&sb, ",\"blocks_per_segment\":");
+    dxb_sb_put_u64(&sb, OXC_BLOCKS_PER_SEGMENT);
+    dxb_sb_puts(&sb, ",\"segment_record_bytes\":");
+    dxb_sb_put_u64(&sb, OXB_SYNC_SEGMENT_RECORD_SIZE);
+    dxb_sb_puts(&sb, ",\"block_table_bytes\":");
+    dxb_sb_put_u64(&sb, OXB_SYNC_BLOCK_TABLE_SIZE);
+    dxb_sb_puts(&sb, ",\"compression\":\"lz4-block\","
+                     "\"sparse_zero_skip\":true,"
+                     "\"endpoints\":{"
+                     "\"descriptor\":\"/api/v1/sync/descriptor\","
+                     "\"segment_table\":\"/api/v1/sync/segments\","
+                     "\"block_table\":\"/api/v1/sync/blocks\","
+                     "\"block\":\"/api/v1/sync/block\"},"
+                     "\"partitions\":[");
+    bool first = true;
+    for (uint32_t i = 0; i < OXOS_MAX_PARTITIONS; i++) {
+        const oxos_partition_entry_t *pe = &handoff->partitions[i];
+        if ((pe->flags & OXOS_PART_FLAG_PRESENT) == 0u) {
+            continue;
+        }
+        bool include = false;
+        if (scope == NULL || dxb_strcmp(scope, "full") == 0) {
+            include = (pe->partition_index > 0u);
+        } else {
+            const char *lbl = oxos_partition_label(pe->partition_index);
+            if (lbl[0] == scope[0]) {
+                include = true;
+            }
+        }
+        if (!include) {
+            continue;
+        }
+        if (!first) {
+            dxb_sb_putc(&sb, ',');
+        }
+        first = false;
+        uint64_t segs = (pe->length_bytes + OXC_SEGMENT_RAW_MAX - 1u) /
+                        OXC_SEGMENT_RAW_MAX;
+        dxb_sb_puts(&sb, "{\"index\":");
+        dxb_sb_put_u64(&sb, pe->partition_index);
+        dxb_sb_puts(&sb, ",\"label\":\"");
+        dxb_sb_puts(&sb, oxos_partition_label(pe->partition_index));
+        dxb_sb_puts(&sb, "\",\"length_bytes\":");
+        dxb_sb_put_u64(&sb, pe->length_bytes);
+        dxb_sb_puts(&sb, ",\"segments\":");
+        dxb_sb_put_u64(&sb, segs);
+        dxb_sb_puts(&sb, ",\"segment_table_bytes\":");
+        dxb_sb_put_u64(&sb, segs * OXB_SYNC_SEGMENT_RECORD_SIZE);
+        dxb_sb_putc(&sb, '}');
+    }
+    dxb_sb_puts(&sb, "]}");
+    return sb.len;
+}
+

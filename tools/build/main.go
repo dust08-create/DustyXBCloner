@@ -17,6 +17,7 @@ var targetSources = []string{
 	"src/util/mem.c",
 	"src/util/libc_shim.c",
 	"src/format/oxb_format.c",
+	"src/format/oxb_sync.c",
 	"src/storage/part_reader.c",
 	"src/ui/fb_ui.c",
 	"src/net/http_server.c",
