@@ -52,6 +52,8 @@ uint16_t FoldChecksum(uint32_t Sum); // folded and inverted: the checksum field
 // the headers and sends it.
 uint8_t *IpPayload();
 void SendIp(const uint8_t *DestinationMac, const uint8_t *DestinationIp, uint8_t Protocol, uint32_t Length, uint8_t TimeToLive = 64);
+// The MAC address of the next hop to Ip (the gateway for an off-subnet address): true from the ARP cache, else false after asking (at most every 500 ms).
+bool RouteMac(const uint8_t Ip[4], uint8_t Mac[6]);
 
 // --- mdns.cpp
 

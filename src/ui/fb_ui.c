@@ -84,6 +84,100 @@ void dxb_fb_draw_text(dxb_fb_t *fb, uint32_t x, uint32_t y, const char *text, ui
     }
 }
 
+bool dxb_fb_draw_qr(dxb_fb_t *fb, const dxb_qr_t *qr, uint32_t x, uint32_t y,
+                    uint32_t scale, uint32_t fg, uint32_t bg) {
+    if (fb == NULL || fb->pixels == NULL || qr == NULL || qr->size == 0u ||
+        scale == 0u) {
+        return false;
+    }
+    uint32_t span = ((uint32_t)qr->size + 8u) * scale; /* + quiet zone */
+    if (x > fb->width || y > fb->height || span > fb->width - x ||
+        span > fb->height - y) {
+        return false;
+    }
+    dxb_fb_rect(fb, x, y, span, span, bg);
+    for (int my = 0; my < (int)qr->size; my++) {
+        for (int mx = 0; mx < (int)qr->size; mx++) {
+            if (dxb_qr_module(qr, mx, my)) {
+                dxb_fb_rect(fb, x + ((uint32_t)mx + 4u) * scale,
+                            y + ((uint32_t)my + 4u) * scale, scale, scale, fg);
+            }
+        }
+    }
+    return true;
+}
+
+bool dxb_ui_render_gdrive_auth(dxb_fb_t *fb, const char *user_code,
+                               const char *verification_url) {
+    if (fb == NULL || fb->pixels == NULL || user_code == NULL ||
+        user_code[0] == '\0') {
+        return false;
+    }
+    const char *url = (verification_url != NULL && verification_url[0] != '\0')
+                          ? verification_url
+                          : "https://www.google.com/device";
+    /* Payload: url, plus "?user_code=..." unless already present. */
+    char payload[DXB_QR_MAX_PAYLOAD + 1u];
+    dxb_strbuf_t sb;
+    dxb_sb_init(&sb, payload, sizeof(payload));
+    dxb_sb_puts(&sb, url);
+    bool has_code = false;
+    for (size_t i = 0u; url[i] != '\0'; i++) {
+        if (url[i] == '?') {
+            has_code = true;
+        }
+    }
+    if (!has_code) {
+        dxb_sb_puts(&sb, "?user_code=");
+        dxb_sb_puts(&sb, user_code);
+    }
+    if (sb.truncated) {
+        return false;
+    }
+    dxb_qr_t qr;
+    if (dxb_qr_encode_text(payload, &qr) == 0u) {
+        return false;
+    }
+
+    dxb_fb_clear(fb, COL_BG);
+    dxb_fb_rect(fb, 0, 0, fb->width, 48, COL_HEADER);
+    dxb_fb_draw_text(fb, 20, 16, "Sign in with Google Drive", COL_TEXT,
+                     COL_HEADER, 2);
+
+    /* Largest integer scale that fits under the banner, at least 4
+     * on the 640x480 target (version 3: 37 modules incl. quiet zone,
+     * scale 8 = 296 px). */
+    uint32_t modules = (uint32_t)qr.size + 8u;
+    uint32_t avail_h = fb->height > 96u ? fb->height - 96u : fb->height;
+    uint32_t scale = avail_h / modules;
+    if (scale > 10u) {
+        scale = 10u;
+    }
+    if (scale == 0u) {
+        scale = 1u;
+    }
+    uint32_t qr_x = 24u;
+    uint32_t qr_y = 72u;
+    if (!dxb_fb_draw_qr(fb, &qr, qr_x, qr_y, scale, 0xFF000000u, 0xFFFFFFFFu)) {
+        return false;
+    }
+
+    uint32_t text_x = qr_x + modules * scale + 24u;
+    if (text_x + 160u > fb->width) {
+        text_x = 24u; /* narrow framebuffer: text under the code */
+    }
+    uint32_t text_y = (text_x == 24u) ? qr_y + modules * scale + 16u : 96u;
+    dxb_fb_draw_text(fb, text_x, text_y, "Scan the QR code, or go to",
+                     COL_TEXT, COL_BG, 1);
+    dxb_fb_draw_text(fb, text_x, text_y + 18u, url, COL_OK, COL_BG, 1);
+    dxb_fb_draw_text(fb, text_x, text_y + 44u, "and enter this code:",
+                     COL_TEXT, COL_BG, 1);
+    dxb_fb_draw_text(fb, text_x, text_y + 66u, user_code, COL_TEXT, COL_BG, 3);
+    dxb_fb_draw_text(fb, text_x, text_y + 110u,
+                     "Waiting for approval...", COL_MUTED, COL_BG, 1);
+    return true;
+}
+
 void dxb_ui_render_status(dxb_fb_t *fb,
                           const oxos_handoff_block_t *handoff,
                           const char *net_status,

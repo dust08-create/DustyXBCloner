@@ -1,4 +1,5 @@
 #include "gdrive_client.h"
+#include "../format/oxb_sync.h"
 
 /* --- Minimal freestanding string / buffer / JSON helpers (zero libc, zero malloc) --- */
 
@@ -95,6 +96,22 @@ static void sb_puts(gd_sb_t *sb, const char *s) {
     }
 }
 
+/* Shift-subtract divide-by-10: a raw 64-bit % or / on 32-bit x86
+ * with -nostdlib would pull in __udivdi3/__umoddi3 from libgcc. */
+static uint64_t gd_u64_divmod10(uint64_t n, uint32_t *rem_out) {
+    uint64_t q = 0u;
+    uint32_t r = 0u;
+    for (int i = 63; i >= 0; i--) {
+        r = (r << 1) | (uint32_t)((n >> i) & 1u);
+        if (r >= 10u) {
+            r -= 10u;
+            q |= (1ULL << i);
+        }
+    }
+    *rem_out = r;
+    return q;
+}
+
 static void sb_put_u64(gd_sb_t *sb, uint64_t v) {
     char tmp[24];
     size_t n = 0u;
@@ -103,8 +120,9 @@ static void sb_put_u64(gd_sb_t *sb, uint64_t v) {
         return;
     }
     while (v > 0u && n < sizeof(tmp)) {
-        tmp[n++] = (char)('0' + (v % 10u));
-        v /= 10u;
+        uint32_t rem = 0u;
+        v = gd_u64_divmod10(v, &rem);
+        tmp[n++] = (char)('0' + rem);
     }
     while (n > 0u) {
         sb_putc(sb, tmp[--n]);
@@ -587,14 +605,15 @@ dxb_gdrive_err_t dxb_gdrive_ensure_root_folder(dxb_gdrive_client_t *gd) {
     return DXB_GDRIVE_OK;
 }
 
-dxb_gdrive_err_t dxb_gdrive_upload_begin(dxb_gdrive_client_t *gd,
-                                         const char *filename,
-                                         const char *mime_type,
-                                         uint64_t total_size,
-                                         dxb_gdrive_upload_t *up) {
+dxb_gdrive_err_t dxb_gdrive_upload_begin_in_folder(dxb_gdrive_client_t *gd,
+                                                   const char *parent_id,
+                                                   const char *filename,
+                                                   const char *mime_type,
+                                                   uint64_t total_size,
+                                                   dxb_gdrive_upload_t *up) {
     if (gd == NULL || up == NULL || filename == NULL || filename[0] == '\0' ||
-        gd->https.request == NULL || gd->oauth.access_token[0] == '\0' ||
-        gd->root_folder_id[0] == '\0') {
+        parent_id == NULL || parent_id[0] == '\0' ||
+        gd->https.request == NULL || gd->oauth.access_token[0] == '\0') {
         return DXB_GDRIVE_ERR_INVALID;
     }
     gd_zero(up, sizeof(*up));
@@ -605,7 +624,7 @@ dxb_gdrive_err_t dxb_gdrive_upload_begin(dxb_gdrive_client_t *gd,
     sb_puts(&sb, "{\"name\":\"");
     sb_put_json_escaped(&sb, filename);
     sb_puts(&sb, "\",\"parents\":[\"");
-    sb_put_json_escaped(&sb, gd->root_folder_id);
+    sb_put_json_escaped(&sb, parent_id);
     sb_puts(&sb, "\"]");
     if (mime_type != NULL && mime_type[0] != '\0') {
         sb_puts(&sb, ",\"mimeType\":\"");
@@ -645,6 +664,18 @@ dxb_gdrive_err_t dxb_gdrive_upload_begin(dxb_gdrive_client_t *gd,
     up->active = true;
     up->complete = false;
     return DXB_GDRIVE_OK;
+}
+
+dxb_gdrive_err_t dxb_gdrive_upload_begin(dxb_gdrive_client_t *gd,
+                                         const char *filename,
+                                         const char *mime_type,
+                                         uint64_t total_size,
+                                         dxb_gdrive_upload_t *up) {
+    if (gd == NULL || gd->root_folder_id[0] == '\0') {
+        return DXB_GDRIVE_ERR_INVALID;
+    }
+    return dxb_gdrive_upload_begin_in_folder(gd, gd->root_folder_id, filename,
+                                             mime_type, total_size, up);
 }
 
 dxb_gdrive_err_t dxb_gdrive_upload_chunk(dxb_gdrive_client_t *gd,
@@ -801,6 +832,744 @@ dxb_gdrive_err_t dxb_gdrive_download_range(dxb_gdrive_client_t *gd,
         return DXB_GDRIVE_ERR_HTTP;
     }
     *out_len = resp.body_len;
+    return DXB_GDRIVE_OK;
+}
+
+/* --- Storage quota, restore space, multi-console layout --- */
+
+/* Parse an unsigned integer that Drive may encode as a JSON string
+ * ("16106127360") or a bare number. Overflow-checked without any
+ * 64-bit division. Returns false if absent or malformed. */
+static bool json_get_u64_flex(const char *json, size_t len, const char *key,
+                              uint64_t *out) {
+    const char *p = json_find_value(json, len, key);
+    const char *end = json + len;
+    if (p == NULL || p >= end) {
+        return false;
+    }
+    bool quoted = (*p == '"');
+    if (quoted) {
+        p++;
+    }
+    if (p >= end || *p < '0' || *p > '9') {
+        return false;
+    }
+    uint64_t v = 0u;
+    while (p < end && *p >= '0' && *p <= '9') {
+        uint32_t d = (uint32_t)(*p - '0');
+        /* (2^64-1)/10 = 1844674407370955161 remainder 5. */
+        if (v > 1844674407370955161ULL ||
+            (v == 1844674407370955161ULL && d > 5u)) {
+            return false;
+        }
+        v = v * 10u + d;
+        p++;
+    }
+    if (quoted && (p >= end || *p != '"')) {
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+dxb_gdrive_err_t dxb_gdrive_parse_quota(const char *json, size_t json_len,
+                                        uint64_t needed_bytes,
+                                        uint64_t margin_bytes,
+                                        dxb_gdrive_quota_t *quota_out) {
+    if (json == NULL || json_len == 0u) {
+        return DXB_GDRIVE_ERR_PARSE;
+    }
+    /* Scope the search to the storageQuota object when present so an
+     * unrelated "limit"/"usage" elsewhere cannot be picked up. */
+    const char *scope = json_find_value(json, json_len, "storageQuota");
+    size_t scope_len = json_len;
+    if (scope != NULL) {
+        scope_len = json_len - (size_t)(scope - json);
+    } else {
+        scope = json;
+    }
+    uint64_t usage = 0u;
+    uint64_t limit = 0u;
+    if (!json_get_u64_flex(scope, scope_len, "usage", &usage)) {
+        return DXB_GDRIVE_ERR_PARSE;
+    }
+    bool has_limit = json_get_u64_flex(scope, scope_len, "limit", &limit);
+    if (!has_limit && json_find_value(scope, scope_len, "limit") != NULL) {
+        return DXB_GDRIVE_ERR_PARSE; /* present but malformed/overflowing */
+    }
+    bool unlimited = !has_limit || limit == 0u;
+    uint64_t remaining = (!unlimited && limit > usage) ? limit - usage : 0u;
+    if (quota_out != NULL) {
+        quota_out->limit = unlimited ? 0u : limit;
+        quota_out->usage = usage;
+        quota_out->remaining = remaining;
+        quota_out->unlimited = unlimited;
+    }
+    if (unlimited) {
+        return DXB_GDRIVE_OK;
+    }
+    if (needed_bytes > UINT64_MAX - margin_bytes) {
+        return DXB_GDRIVE_ERR_QUOTA; /* cannot ever fit */
+    }
+    return remaining >= needed_bytes + margin_bytes ? DXB_GDRIVE_OK
+                                                     : DXB_GDRIVE_ERR_QUOTA;
+}
+
+dxb_gdrive_err_t dxb_gdrive_check_quota(dxb_gdrive_client_t *gd,
+                                        uint64_t needed_bytes,
+                                        uint64_t margin_bytes,
+                                        dxb_gdrive_quota_t *quota_out) {
+    if (gd == NULL || gd->https.request == NULL ||
+        gd->oauth.access_token[0] == '\0') {
+        return DXB_GDRIVE_ERR_AUTH;
+    }
+    dxb_https_req_t req;
+    gd_zero(&req, sizeof(req));
+    req.method = "GET";
+    req.host = "www.googleapis.com";
+    req.port = 443u;
+    req.path = "/drive/v3/about?fields=storageQuota";
+    req.bearer_token = gd->oauth.access_token;
+    dxb_https_resp_t resp;
+    if (gd_do_request(gd, &req, &resp) != 0) {
+        return DXB_GDRIVE_ERR_NET;
+    }
+    if (resp.status_code == 401) {
+        return DXB_GDRIVE_ERR_AUTH;
+    }
+    if (resp.status_code != 200) {
+        return DXB_GDRIVE_ERR_HTTP;
+    }
+    return dxb_gdrive_parse_quota((const char *)resp.body, resp.body_len,
+                                  needed_bytes, margin_bytes, quota_out);
+}
+
+/* "C", "C:", "c" or "Partition2" -> partition index, or -1. */
+static int partition_index_from_label(const char *label) {
+    if (label == NULL || label[0] == '\0') {
+        return -1;
+    }
+    const char *p = label;
+    const char *prefix = "Partition";
+    size_t i = 0u;
+    while (prefix[i] != '\0' && gd_tolower(p[i]) == gd_tolower(prefix[i])) {
+        i++;
+    }
+    if (prefix[i] == '\0') {
+        p += i;
+        if (*p < '0' || *p > '9') {
+            return -1;
+        }
+        int v = 0;
+        while (*p >= '0' && *p <= '9') {
+            v = v * 10 + (*p - '0');
+            if (v > 14) {
+                return -1;
+            }
+            p++;
+        }
+        return *p == '\0' ? v : -1;
+    }
+    char c = gd_tolower(label[0]);
+    if (label[1] != '\0' && !(label[1] == ':' && label[2] == '\0')) {
+        return -1;
+    }
+    switch (c) {
+        case 'e': return 1;
+        case 'c': return 2;
+        case 'x': return 3;
+        case 'y': return 4;
+        case 'z': return 5;
+        case 'f': return 6;
+        case 'g': return 7;
+        default: return -1;
+    }
+}
+
+dxb_gdrive_err_t dxb_gdrive_check_restore_space(
+    const char *manifest_json, size_t manifest_len,
+    const oxos_handoff_block_t *handoff) {
+    if (manifest_json == NULL || manifest_len == 0u || handoff == NULL) {
+        return DXB_GDRIVE_ERR_PARSE;
+    }
+    const char *arr = json_find_value(manifest_json, manifest_len, "partitions");
+    const char *end = manifest_json + manifest_len;
+    if (arr == NULL || arr >= end || *arr != '[') {
+        return DXB_GDRIVE_ERR_PARSE;
+    }
+    uint64_t sum_required = 0u;
+    uint64_t sum_target = 0u;
+    uint32_t seen_mask = 0u;
+    size_t count = 0u;
+    const char *p = arr + 1;
+    while (p < end && *p != ']') {
+        if (*p != '{') {
+            p++;
+            continue;
+        }
+        /* Find this object's closing brace (strings in a manifest
+         * partition entry never contain braces). */
+        const char *obj = p;
+        int depth = 0;
+        while (p < end) {
+            if (*p == '{') {
+                depth++;
+            } else if (*p == '}') {
+                depth--;
+                if (depth == 0) {
+                    p++;
+                    break;
+                }
+            }
+            p++;
+        }
+        if (depth != 0) {
+            return DXB_GDRIVE_ERR_PARSE;
+        }
+        size_t obj_len = (size_t)(p - obj);
+        uint32_t index = 0u;
+        bool has_index = json_get_u32(obj, obj_len, "index", &index) ||
+                         json_get_u32(obj, obj_len, "partition_index", &index);
+        char label[24];
+        bool has_label = json_get_string(obj, obj_len, "label", label,
+                                         sizeof(label));
+        if (has_label) {
+            int from_label = partition_index_from_label(label);
+            if (from_label < 0 ||
+                (has_index && (uint32_t)from_label != index)) {
+                return DXB_GDRIVE_ERR_PARSE;
+            }
+            index = (uint32_t)from_label;
+            has_index = true;
+        }
+        uint64_t required = 0u;
+        bool has_required =
+            json_get_u64_flex(obj, obj_len, "length_bytes", &required) ||
+            json_get_u64_flex(obj, obj_len, "required_bytes", &required) ||
+            json_get_u64_flex(obj, obj_len, "size_bytes", &required);
+        if (!has_index || !has_required || index >= OXOS_MAX_PARTITIONS ||
+            (seen_mask & (1u << index)) != 0u) {
+            return DXB_GDRIVE_ERR_PARSE;
+        }
+        seen_mask |= (1u << index);
+        count++;
+
+        const oxos_partition_entry_t *target = NULL;
+        for (uint32_t i = 0u; i < OXOS_MAX_PARTITIONS; i++) {
+            if (handoff->partitions[i].partition_index == index &&
+                (handoff->partitions[i].flags & OXOS_PART_FLAG_PRESENT) != 0u) {
+                target = &handoff->partitions[i];
+                break;
+            }
+        }
+        if (target == NULL ||
+            (target->flags & OXOS_PART_FLAG_READABLE) == 0u ||
+            target->length_bytes < required) {
+            return DXB_GDRIVE_ERR_SPACE;
+        }
+        sum_required = required > UINT64_MAX - sum_required
+                           ? UINT64_MAX
+                           : sum_required + required;
+        sum_target = target->length_bytes > UINT64_MAX - sum_target
+                         ? UINT64_MAX
+                         : sum_target + target->length_bytes;
+    }
+    if (count == 0u) {
+        return DXB_GDRIVE_ERR_PARSE;
+    }
+    uint64_t total = 0u;
+    if (json_get_u64_flex(manifest_json, manifest_len, "total_bytes", &total) ||
+        json_get_u64_flex(manifest_json, manifest_len, "total_length_bytes",
+                          &total)) {
+        if (total < sum_required) {
+            return DXB_GDRIVE_ERR_PARSE; /* inconsistent manifest */
+        }
+        if (total > sum_target) {
+            return DXB_GDRIVE_ERR_SPACE;
+        }
+    }
+    return DXB_GDRIVE_OK;
+}
+
+static bool gd_is_hex(const char *s, size_t min_len, size_t max_len) {
+    if (s == NULL) {
+        return false;
+    }
+    size_t n = gd_strlen(s);
+    if (n < min_len || n > max_len) {
+        return false;
+    }
+    for (size_t i = 0u; i < n; i++) {
+        char c = s[i];
+        bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                  (c >= 'A' && c <= 'F');
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool dxb_gdrive_console_id(const uint8_t *eeprom, size_t eeprom_len,
+                           char *out, size_t out_cap) {
+    if (eeprom == NULL || eeprom_len == 0u || out == NULL ||
+        out_cap < DXB_GDRIVE_CONSOLE_ID_MAX) {
+        return false;
+    }
+    static const char domain[] = "DustyXBCloner/console-id/v1";
+    static const char hex[] = "0123456789abcdef";
+    oxb_sha256_ctx_t ctx;
+    oxb_sha256_init(&ctx);
+    oxb_sha256_update(&ctx, (const uint8_t *)domain, sizeof(domain));
+    oxb_sha256_update(&ctx, eeprom, eeprom_len);
+    uint8_t digest[OXB_SHA256_DIGEST_SIZE];
+    oxb_sha256_final(&ctx, digest);
+    for (size_t i = 0u; i < 16u; i++) {
+        out[2u * i] = hex[(digest[i] >> 4) & 0xFu];
+        out[2u * i + 1u] = hex[digest[i] & 0xFu];
+    }
+    out[32] = '\0';
+    return true;
+}
+
+static const char *gd_partition_label(uint32_t index) {
+    switch (index) {
+        case 1u: return "E";
+        case 2u: return "C";
+        case 3u: return "X";
+        case 4u: return "Y";
+        case 5u: return "Z";
+        case 6u: return "F";
+        case 7u: return "G";
+        default: return "?";
+    }
+}
+
+size_t dxb_gdrive_format_console_json(char *out, size_t out_cap,
+                                      const char *console_id,
+                                      uint32_t ram_mb,
+                                      const char *kernel_version,
+                                      const oxos_handoff_block_t *handoff) {
+    if (out == NULL || out_cap == 0u || !gd_is_hex(console_id, 16u, 32u)) {
+        return 0u;
+    }
+    gd_sb_t sb;
+    sb_init(&sb, out, out_cap);
+    sb_puts(&sb, "{\"console_id\":\"");
+    sb_puts(&sb, console_id);
+    sb_puts(&sb, "\",\"ram_mb\":");
+    sb_put_u64(&sb, ram_mb);
+    sb_puts(&sb, ",\"kernel_version\":\"");
+    sb_put_json_escaped(&sb, kernel_version != NULL ? kernel_version : "");
+    sb_puts(&sb, "\",\"partitions\":[");
+    bool first = true;
+    if (handoff != NULL) {
+        for (uint32_t i = 0u; i < OXOS_MAX_PARTITIONS; i++) {
+            const oxos_partition_entry_t *pe = &handoff->partitions[i];
+            if ((pe->flags & OXOS_PART_FLAG_PRESENT) == 0u) {
+                continue;
+            }
+            if (!first) {
+                sb_putc(&sb, ',');
+            }
+            first = false;
+            sb_puts(&sb, "{\"index\":");
+            sb_put_u64(&sb, pe->partition_index);
+            sb_puts(&sb, ",\"label\":\"");
+            sb_puts(&sb, gd_partition_label(pe->partition_index));
+            sb_puts(&sb, "\",\"length_bytes\":");
+            sb_put_u64(&sb, pe->length_bytes);
+            sb_putc(&sb, '}');
+        }
+    }
+    sb_puts(&sb, "]}\n");
+    /* gd_sb_t drops overflow silently; treat a full buffer as an
+     * error rather than uploading truncated JSON. */
+    if (sb.len + 1u >= out_cap) {
+        out[0] = '\0';
+        return 0u;
+    }
+    return sb.len;
+}
+
+bool dxb_gdrive_blob_name(const char *sha256_hex, char *out, size_t out_cap) {
+    if (out == NULL || out_cap < DXB_GDRIVE_BLOB_NAME_MAX ||
+        !gd_is_hex(sha256_hex, 64u, 64u)) {
+        return false;
+    }
+    for (size_t i = 0u; i < 64u; i++) {
+        out[i] = gd_tolower(sha256_hex[i]);
+    }
+    gd_strlcpy(out + 64, ".oxc", out_cap - 64u);
+    return true;
+}
+
+/* Names/ids interpolated into a Drive query must not be able to
+ * break out of the quoted string. */
+static bool gd_query_safe(const char *s) {
+    if (s == NULL || s[0] == '\0') {
+        return false;
+    }
+    for (size_t i = 0u; s[i] != '\0'; i++) {
+        if (s[i] == '\'' || s[i] == '\\' || (uint8_t)s[i] < 0x20u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static dxb_gdrive_err_t gd_search_first_id(dxb_gdrive_client_t *gd,
+                                           const char *query,
+                                           char *id_out, size_t id_cap,
+                                           bool *found_out) {
+    char path[1024];
+    gd_sb_t sb;
+    sb_init(&sb, path, sizeof(path));
+    sb_puts(&sb, "/drive/v3/files?fields=files(id,name,modifiedTime)&q=");
+    sb_put_urlenc(&sb, query);
+    if (sb.len + 1u >= sizeof(path)) {
+        return DXB_GDRIVE_ERR_INVALID;
+    }
+    dxb_https_req_t req;
+    gd_zero(&req, sizeof(req));
+    req.method = "GET";
+    req.host = "www.googleapis.com";
+    req.port = 443u;
+    req.path = path;
+    req.bearer_token = gd->oauth.access_token;
+    dxb_https_resp_t resp;
+    if (gd_do_request(gd, &req, &resp) != 0) {
+        return DXB_GDRIVE_ERR_NET;
+    }
+    if (resp.status_code == 401) {
+        return DXB_GDRIVE_ERR_AUTH;
+    }
+    if (resp.status_code != 200) {
+        return DXB_GDRIVE_ERR_HTTP;
+    }
+    *found_out = json_get_string((const char *)resp.body, resp.body_len, "id",
+                                 id_out, id_cap) &&
+                 id_out[0] != '\0';
+    return DXB_GDRIVE_OK;
+}
+
+dxb_gdrive_err_t dxb_gdrive_ensure_folder(dxb_gdrive_client_t *gd,
+                                          const char *parent_id,
+                                          const char *name,
+                                          char *id_out, size_t id_cap) {
+    if (gd == NULL || gd->https.request == NULL ||
+        gd->oauth.access_token[0] == '\0' || id_out == NULL || id_cap == 0u ||
+        !gd_query_safe(parent_id) || !gd_query_safe(name)) {
+        return DXB_GDRIVE_ERR_INVALID;
+    }
+    char query[512];
+    gd_sb_t sb;
+    sb_init(&sb, query, sizeof(query));
+    sb_puts(&sb, "name='");
+    sb_puts(&sb, name);
+    sb_puts(&sb, "' and mimeType='application/vnd.google-apps.folder' and '");
+    sb_puts(&sb, parent_id);
+    sb_puts(&sb, "' in parents and trashed=false");
+    if (sb.len + 1u >= sizeof(query)) {
+        return DXB_GDRIVE_ERR_INVALID;
+    }
+    bool found = false;
+    dxb_gdrive_err_t rc = gd_search_first_id(gd, query, id_out, id_cap, &found);
+    if (rc != DXB_GDRIVE_OK || found) {
+        return rc;
+    }
+    char meta[512];
+    sb_init(&sb, meta, sizeof(meta));
+    sb_puts(&sb, "{\"name\":\"");
+    sb_put_json_escaped(&sb, name);
+    sb_puts(&sb, "\",\"mimeType\":\"application/vnd.google-apps.folder\","
+                 "\"parents\":[\"");
+    sb_put_json_escaped(&sb, parent_id);
+    sb_puts(&sb, "\"]}");
+    if (sb.len + 1u >= sizeof(meta)) {
+        return DXB_GDRIVE_ERR_INVALID;
+    }
+    dxb_https_req_t req;
+    gd_zero(&req, sizeof(req));
+    req.method = "POST";
+    req.host = "www.googleapis.com";
+    req.port = 443u;
+    req.path = "/drive/v3/files?fields=id";
+    req.content_type = "application/json; charset=UTF-8";
+    req.bearer_token = gd->oauth.access_token;
+    req.body = (const uint8_t *)meta;
+    req.body_len = sb.len;
+    dxb_https_resp_t resp;
+    if (gd_do_request(gd, &req, &resp) != 0) {
+        return DXB_GDRIVE_ERR_NET;
+    }
+    if (resp.status_code == 401) {
+        return DXB_GDRIVE_ERR_AUTH;
+    }
+    if (resp.status_code != 200 && resp.status_code != 201) {
+        return DXB_GDRIVE_ERR_HTTP;
+    }
+    if (!json_get_string((const char *)resp.body, resp.body_len, "id", id_out,
+                         id_cap) ||
+        id_out[0] == '\0') {
+        return DXB_GDRIVE_ERR_PARSE;
+    }
+    return DXB_GDRIVE_OK;
+}
+
+dxb_gdrive_err_t dxb_gdrive_ensure_console_layout(
+    dxb_gdrive_client_t *gd, const char *console_id,
+    const char *timestamp, dxb_gdrive_layout_t *layout_out) {
+    if (gd == NULL || layout_out == NULL ||
+        gd->root_folder_id[0] == '\0' || !gd_is_hex(console_id, 16u, 32u) ||
+        timestamp == NULL || timestamp[0] == '\0') {
+        return DXB_GDRIVE_ERR_INVALID;
+    }
+    for (size_t i = 0u; timestamp[i] != '\0'; i++) {
+        char c = timestamp[i];
+        bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+                  (c >= 'A' && c <= 'Z') || c == '-' || c == '_' ||
+                  c == '.';
+        if (!ok) {
+            return DXB_GDRIVE_ERR_INVALID;
+        }
+    }
+    gd_zero(layout_out, sizeof(*layout_out));
+    dxb_gdrive_err_t rc = dxb_gdrive_ensure_folder(
+        gd, gd->root_folder_id, "consoles", layout_out->consoles_id,
+        sizeof(layout_out->consoles_id));
+    if (rc == DXB_GDRIVE_OK) {
+        rc = dxb_gdrive_ensure_folder(gd, layout_out->consoles_id, console_id,
+                                      layout_out->console_id_folder,
+                                      sizeof(layout_out->console_id_folder));
+    }
+    if (rc == DXB_GDRIVE_OK) {
+        rc = dxb_gdrive_ensure_folder(gd, layout_out->console_id_folder,
+                                      "checkpoints",
+                                      layout_out->checkpoints_id,
+                                      sizeof(layout_out->checkpoints_id));
+    }
+    if (rc == DXB_GDRIVE_OK) {
+        rc = dxb_gdrive_ensure_folder(gd, layout_out->checkpoints_id,
+                                      timestamp, layout_out->checkpoint_id,
+                                      sizeof(layout_out->checkpoint_id));
+    }
+    if (rc == DXB_GDRIVE_OK) {
+        rc = dxb_gdrive_ensure_folder(gd, gd->root_folder_id, "blobs",
+                                      layout_out->blobs_id,
+                                      sizeof(layout_out->blobs_id));
+    }
+    return rc;
+}
+
+dxb_gdrive_err_t dxb_gdrive_find_blob(dxb_gdrive_client_t *gd,
+                                      const char *blobs_id,
+                                      const char *sha256_hex,
+                                      char *id_out, size_t id_cap,
+                                      bool *found_out) {
+    char blob_name[DXB_GDRIVE_BLOB_NAME_MAX];
+    if (gd == NULL || gd->https.request == NULL ||
+        gd->oauth.access_token[0] == '\0' || id_out == NULL || id_cap == 0u ||
+        found_out == NULL || !gd_query_safe(blobs_id) ||
+        !dxb_gdrive_blob_name(sha256_hex, blob_name, sizeof(blob_name))) {
+        return DXB_GDRIVE_ERR_INVALID;
+    }
+    char query[384];
+    gd_sb_t sb;
+    sb_init(&sb, query, sizeof(query));
+    sb_puts(&sb, "name='");
+    sb_puts(&sb, blob_name);
+    sb_puts(&sb, "' and '");
+    sb_puts(&sb, blobs_id);
+    sb_puts(&sb, "' in parents and trashed=false");
+    if (sb.len + 1u >= sizeof(query)) {
+        return DXB_GDRIVE_ERR_INVALID;
+    }
+    id_out[0] = '\0';
+    return gd_search_first_id(gd, query, id_out, id_cap, found_out);
+}
+
+dxb_gdrive_err_t dxb_gdrive_upload_blob_if_missing(
+    dxb_gdrive_client_t *gd, const char *blobs_id, const char *sha256_hex,
+    const uint8_t *data, size_t data_len, bool *skipped_out) {
+    if (data == NULL || data_len == 0u || skipped_out == NULL) {
+        return DXB_GDRIVE_ERR_INVALID;
+    }
+    char existing_id[DXB_GDRIVE_ID_MAX];
+    bool found = false;
+    dxb_gdrive_err_t rc = dxb_gdrive_find_blob(
+        gd, blobs_id, sha256_hex, existing_id, sizeof(existing_id), &found);
+    if (rc != DXB_GDRIVE_OK) {
+        return rc;
+    }
+    *skipped_out = found;
+    if (found) {
+        return DXB_GDRIVE_OK;
+    }
+    char blob_name[DXB_GDRIVE_BLOB_NAME_MAX];
+    (void)dxb_gdrive_blob_name(sha256_hex, blob_name, sizeof(blob_name));
+    dxb_gdrive_upload_t up;
+    rc = dxb_gdrive_upload_begin_in_folder(gd, blobs_id, blob_name,
+                                           "application/octet-stream",
+                                           (uint64_t)data_len, &up);
+    if (rc != DXB_GDRIVE_OK) {
+        return rc;
+    }
+    size_t offset = 0u;
+    while (offset < data_len) {
+        size_t chunk = data_len - offset;
+        if (chunk > DXB_GDRIVE_CHUNK_ALIGN) {
+            chunk = DXB_GDRIVE_CHUNK_ALIGN;
+        }
+        rc = dxb_gdrive_upload_chunk(gd, &up, data + offset, chunk);
+        if (rc != DXB_GDRIVE_OK) {
+            return rc;
+        }
+        offset += chunk;
+    }
+    return up.complete ? DXB_GDRIVE_OK : DXB_GDRIVE_ERR_HTTP;
+}
+
+dxb_gdrive_err_t dxb_gdrive_upload_console_json(
+    dxb_gdrive_client_t *gd, const char *console_folder_id,
+    const char *console_id, uint32_t ram_mb, const char *kernel_version,
+    const oxos_handoff_block_t *handoff) {
+    char json[1024];
+    size_t len = dxb_gdrive_format_console_json(json, sizeof(json), console_id,
+                                                ram_mb, kernel_version,
+                                                handoff);
+    if (len == 0u) {
+        return DXB_GDRIVE_ERR_INVALID;
+    }
+    dxb_gdrive_upload_t up;
+    dxb_gdrive_err_t rc = dxb_gdrive_upload_begin_in_folder(
+        gd, console_folder_id, "console.json", "application/json",
+        (uint64_t)len, &up);
+    if (rc != DXB_GDRIVE_OK) {
+        return rc;
+    }
+    rc = dxb_gdrive_upload_chunk(gd, &up, (const uint8_t *)json, len);
+    if (rc != DXB_GDRIVE_OK) {
+        return rc;
+    }
+    return up.complete ? DXB_GDRIVE_OK : DXB_GDRIVE_ERR_HTTP;
+}
+
+static int gd_strcmp(const char *a, const char *b) {
+    size_t i = 0u;
+    while (a[i] != '\0' && a[i] == b[i]) {
+        i++;
+    }
+    return (int)(uint8_t)a[i] - (int)(uint8_t)b[i];
+}
+
+void dxb_gdrive_sort_entries_newest_first(dxb_gdrive_entry_t *entries,
+                                          size_t count) {
+    if (entries == NULL) {
+        return;
+    }
+    for (size_t i = 1u; i < count; i++) {
+        dxb_gdrive_entry_t tmp = entries[i];
+        size_t j = i;
+        while (j > 0u) {
+            int by_time = gd_strcmp(entries[j - 1u].modified_time,
+                                    tmp.modified_time);
+            int by_name = gd_strcmp(entries[j - 1u].name, tmp.name);
+            if (by_time > 0 || (by_time == 0 && by_name >= 0)) {
+                break;
+            }
+            entries[j] = entries[j - 1u];
+            j--;
+        }
+        entries[j] = tmp;
+    }
+}
+
+dxb_gdrive_err_t dxb_gdrive_list_children(dxb_gdrive_client_t *gd,
+                                          const char *parent_id,
+                                          dxb_gdrive_entry_t *entries,
+                                          size_t max_entries,
+                                          size_t *count_out) {
+    if (gd == NULL || gd->https.request == NULL ||
+        gd->oauth.access_token[0] == '\0' || entries == NULL ||
+        count_out == NULL || !gd_query_safe(parent_id)) {
+        return DXB_GDRIVE_ERR_INVALID;
+    }
+    *count_out = 0u;
+    char query[256];
+    gd_sb_t sb;
+    sb_init(&sb, query, sizeof(query));
+    sb_putc(&sb, '\'');
+    sb_puts(&sb, parent_id);
+    sb_puts(&sb, "' in parents and trashed=false");
+    char path[768];
+    sb_init(&sb, path, sizeof(path));
+    sb_puts(&sb, "/drive/v3/files?fields=files(id,name,modifiedTime)"
+                 "&orderBy=modifiedTime%20desc&q=");
+    sb_put_urlenc(&sb, query);
+    if (sb.len + 1u >= sizeof(path)) {
+        return DXB_GDRIVE_ERR_INVALID;
+    }
+    dxb_https_req_t req;
+    gd_zero(&req, sizeof(req));
+    req.method = "GET";
+    req.host = "www.googleapis.com";
+    req.port = 443u;
+    req.path = path;
+    req.bearer_token = gd->oauth.access_token;
+    dxb_https_resp_t resp;
+    if (gd_do_request(gd, &req, &resp) != 0) {
+        return DXB_GDRIVE_ERR_NET;
+    }
+    if (resp.status_code == 401) {
+        return DXB_GDRIVE_ERR_AUTH;
+    }
+    if (resp.status_code != 200) {
+        return DXB_GDRIVE_ERR_HTTP;
+    }
+    const char *json = (const char *)resp.body;
+    const char *arr = json_find_value(json, resp.body_len, "files");
+    const char *end = json + resp.body_len;
+    if (arr == NULL || arr >= end || *arr != '[') {
+        return DXB_GDRIVE_ERR_PARSE;
+    }
+    size_t count = 0u;
+    const char *p = arr + 1;
+    while (p < end && *p != ']' && count < max_entries) {
+        if (*p != '{') {
+            p++;
+            continue;
+        }
+        const char *obj = p;
+        int depth = 0;
+        while (p < end) {
+            if (*p == '{') {
+                depth++;
+            } else if (*p == '}') {
+                depth--;
+                if (depth == 0) {
+                    p++;
+                    break;
+                }
+            }
+            p++;
+        }
+        if (depth != 0) {
+            return DXB_GDRIVE_ERR_PARSE;
+        }
+        size_t obj_len = (size_t)(p - obj);
+        dxb_gdrive_entry_t *e = &entries[count];
+        gd_zero(e, sizeof(*e));
+        if (!json_get_string(obj, obj_len, "id", e->id, sizeof(e->id)) ||
+            !json_get_string(obj, obj_len, "name", e->name, sizeof(e->name))) {
+            continue;
+        }
+        (void)json_get_string(obj, obj_len, "modifiedTime", e->modified_time,
+                              sizeof(e->modified_time));
+        count++;
+    }
+    dxb_gdrive_sort_entries_newest_first(entries, count);
+    *count_out = count;
     return DXB_GDRIVE_OK;
 }
 
