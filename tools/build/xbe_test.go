@@ -1,9 +1,12 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"debug/elf"
 	"encoding/binary"
+	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -457,9 +460,9 @@ func TestRealTargetBuildXBELayoutIfToolchainPresent(t *testing.T) {
 	tmpDir := t.TempDir()
 	wantOrdinals := []uint32{1, 2, 3, 45, 49, 151, 164, 166, 171, 173, 177, 178, 181, 187, 190, 196, 202, 219, 236, 324, 326}
 
-	// 1. Release build: must NOT contain remote-debug/relaunch symbols/strings
+	// 1. Release build (with -package): must NOT contain remote-debug/relaunch symbols/strings
 	outRel := filepath.Join(tmpDir, "DustyXBCloner.xbe")
-	cmd := exec.Command("go", "run", ".", "-root", repoRoot, "-out", outRel)
+	cmd := exec.Command("go", "run", ".", "-root", repoRoot, "-out", outRel, "-package")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("release target build failed: %v\n%s", err, string(out))
 	}
@@ -471,6 +474,11 @@ func TestRealTargetBuildXBELayoutIfToolchainPresent(t *testing.T) {
 	if bytes.Contains(relXBE, []byte("cloner_dev.xbe")) || bytes.Contains(relXBE, []byte("dev: relaunch scheduled")) {
 		t.Fatalf("release XBE unexpectedly contains dev control/relaunch strings")
 	}
+	zipBytes, err := os.ReadFile(filepath.Join(tmpDir, releaseZipName))
+	if err != nil {
+		t.Fatalf("read release zip: %v", err)
+	}
+	verifyReleaseZip(t, zipBytes, relXBE)
 
 	// 2. Dev build (-dev): must contain dev control/relaunch support
 	outDev := filepath.Join(tmpDir, "DustyXBCloner-dev.xbe")
@@ -486,4 +494,62 @@ func TestRealTargetBuildXBELayoutIfToolchainPresent(t *testing.T) {
 	if !bytes.Contains(devXBE, []byte("cloner_dev.xbe")) {
 		t.Fatalf("dev XBE missing expected cloner_dev.xbe target path")
 	}
+}
+
+func verifyReleaseZip(t *testing.T, zipBytes, wantXBE []byte) {
+	t.Helper()
+	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	if err != nil {
+		t.Fatalf("open release zip: %v", err)
+	}
+	files := make(map[string][]byte, len(zr.File))
+	for _, f := range zr.File {
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatalf("open zip entry %s: %v", f.Name, err)
+		}
+		data, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil {
+			t.Fatalf("read zip entry %s: %v", f.Name, err)
+		}
+		files[f.Name] = data
+	}
+	if len(files) != 3 {
+		t.Fatalf("expected 3 entries in release zip, got %d", len(files))
+	}
+	gotXBE, ok := files["DustyXBCloner/default.xbe"]
+	if !ok || !bytes.Equal(gotXBE, wantXBE) {
+		t.Fatalf("DustyXBCloner/default.xbe missing or does not match release XBE")
+	}
+	readme, ok := files["DustyXBCloner/README.txt"]
+	if !ok || !strings.Contains(string(readme), `D:\`) || !strings.Contains(strings.ToLower(string(readme)), "rename") {
+		t.Fatalf("DustyXBCloner/README.txt missing expected launch dir D:\\ or rename note")
+	}
+	oauthRaw, ok := files["DustyXBCloner/oauth.example.json"]
+	if !ok {
+		t.Fatalf("DustyXBCloner/oauth.example.json missing")
+	}
+	var oauth struct {
+		ClientID     string `json:"client_id"`
+		ClientSecret string `json:"client_secret"`
+	}
+	if err := json.Unmarshal(oauthRaw, &oauth); err != nil {
+		t.Fatalf("parse oauth.example.json: %v", err)
+	}
+	if oauth.ClientID != "YOUR_TV_CLIENT_ID.apps.googleusercontent.com" || oauth.ClientSecret != "YOUR_TV_CLIENT_SECRET" {
+		t.Fatalf("unexpected oauth.example.json placeholders: %+v", oauth)
+	}
+}
+
+func TestBuildReleaseZip(t *testing.T) {
+	if _, err := BuildReleaseZip([]byte("NOTXBE")); err == nil {
+		t.Fatalf("expected BuildReleaseZip to reject invalid XBE payload")
+	}
+	fakeXBE := append([]byte("XBEH"), bytes.Repeat([]byte{0x00}, 64)...)
+	zipBytes, err := BuildReleaseZip(fakeXBE)
+	if err != nil {
+		t.Fatalf("BuildReleaseZip failed: %v", err)
+	}
+	verifyReleaseZip(t, zipBytes, fakeXBE)
 }
