@@ -52,7 +52,7 @@ bool dxb_part_reader_open(dxb_part_reader_t *r, uint32_t partition_index) {
         FILE_READ_DATA | SYNCHRONIZE,
         &oa,
         &iosb,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         FILE_SYNCHRONOUS_IO_NONALERT);
 
     if (st != STATUS_SUCCESS || h == NULL) {

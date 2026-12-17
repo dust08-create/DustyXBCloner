@@ -143,15 +143,19 @@ func TestKernelThunkOrdinals(t *testing.T) {
 		45,  // HalReadSMBusValue
 		49,  // HalReturnToFirmware
 		151, // KeStallExecutionProcessor
+		164, // LaunchDataPage
 		166, // MmAllocateContiguousMemoryEx
 		171, // MmFreeContiguousMemory
 		173, // MmGetPhysicalAddress
 		177, // MmMapIoSpace
+		178, // MmPersistContiguousMemory
 		181, // MmQueryStatistics
 		187, // NtClose
+		190, // NtCreateFile
 		196, // NtDeviceIoControlFile
 		202, // NtOpenFile
 		219, // NtReadFile
+		236, // NtWriteFile
 		324, // XboxKrnlVersion
 		326, // XeImageFileName
 	}
@@ -418,7 +422,7 @@ func verifyXBELayoutAndThunks(t *testing.T, xbe []byte, wantOrdinals []uint32) {
 }
 
 func TestBuildXBEFromELFValidatedLayout(t *testing.T) {
-	wantOrdinals := []uint32{1, 2, 3, 45, 49, 151, 166, 171, 173, 177, 181, 187, 196, 202, 219, 324, 326}
+	wantOrdinals := []uint32{1, 2, 3, 45, 49, 151, 164, 166, 171, 173, 177, 178, 181, 187, 190, 196, 202, 219, 236, 324, 326}
 	thunkBuf := make([]byte, (len(wantOrdinals)+1)*4)
 	for i, ord := range wantOrdinals {
 		binary.LittleEndian.PutUint32(thunkBuf[i*4:], 0x80000000|ord)
@@ -450,15 +454,36 @@ func TestRealTargetBuildXBELayoutIfToolchainPresent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	outXBE := filepath.Join(t.TempDir(), "DustyXBCloner.xbe")
-	cmd := exec.Command("go", "run", ".", "-root", repoRoot, "-out", outXBE)
+	tmpDir := t.TempDir()
+	wantOrdinals := []uint32{1, 2, 3, 45, 49, 151, 164, 166, 171, 173, 177, 178, 181, 187, 190, 196, 202, 219, 236, 324, 326}
+
+	// 1. Release build: must NOT contain remote-debug/relaunch symbols/strings
+	outRel := filepath.Join(tmpDir, "DustyXBCloner.xbe")
+	cmd := exec.Command("go", "run", ".", "-root", repoRoot, "-out", outRel)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("target build failed: %v\n%s", err, string(out))
+		t.Fatalf("release target build failed: %v\n%s", err, string(out))
 	}
-	xbe, err := os.ReadFile(outXBE)
+	relXBE, err := os.ReadFile(outRel)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantOrdinals := []uint32{1, 2, 3, 45, 49, 151, 166, 171, 173, 177, 181, 187, 196, 202, 219, 324, 326}
-	verifyXBELayoutAndThunks(t, xbe, wantOrdinals)
+	verifyXBELayoutAndThunks(t, relXBE, wantOrdinals)
+	if bytes.Contains(relXBE, []byte("cloner_dev.xbe")) || bytes.Contains(relXBE, []byte("dev: relaunch scheduled")) {
+		t.Fatalf("release XBE unexpectedly contains dev control/relaunch strings")
+	}
+
+	// 2. Dev build (-dev): must contain dev control/relaunch support
+	outDev := filepath.Join(tmpDir, "DustyXBCloner-dev.xbe")
+	cmdDev := exec.Command("go", "run", ".", "-root", repoRoot, "-dev", "-out", outDev)
+	if out, err := cmdDev.CombinedOutput(); err != nil {
+		t.Fatalf("dev target build failed: %v\n%s", err, string(out))
+	}
+	devXBE, err := os.ReadFile(outDev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifyXBELayoutAndThunks(t, devXBE, wantOrdinals)
+	if !bytes.Contains(devXBE, []byte("cloner_dev.xbe")) {
+		t.Fatalf("dev XBE missing expected cloner_dev.xbe target path")
+	}
 }

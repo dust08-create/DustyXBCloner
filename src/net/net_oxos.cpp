@@ -2,13 +2,17 @@
 #include "http_server.h"
 #include "../boot/xbox_krnl.h"
 #include "../storage/part_reader.h"
+#include "../util/dev_log.h"
 #include "../util/mem.h"
+#if defined(CLONER_DEV) && CLONER_DEV
+#include "../dev/dev_ctl.h"
+#endif
 
 #include <network/network_stack.h>
 #include <network/network_card.h>
 
 /*
- * Live MCPX NVNet + DHCP + mDNS + TCP :8080 HTTP/1.1 Server Driver
+ * Live MCPX NVNet + DHCP + mDNS (dustyxbcloner.local) + TCP :80 HTTP/1.1 Server Driver
  *
  * Uses the vendored OXOS shared network stack (GPL-2.0) with static/contiguous
  * memory pools totaling ~710 KiB (well within the 64 MB stock Xbox budget).
@@ -303,7 +307,7 @@ bool dxb_net_init(const dxb_http_context_t *http_ctx) {
     cfg.FixedIp[2]          = 1u;
     cfg.FixedIp[3]          = 99u;
     cfg.TcpPort             = DXB_HTTP_PORT;
-    cfg.HostName            = "DustyXBCloner";
+    cfg.HostName            = DXB_MDNS_HOSTNAME;
     cfg.Milliseconds        = pm_milliseconds;
     cfg.Descriptors         = g_desc_mem;
     cfg.DescriptorsPhysical = dxb_kernel_thunks.MmGetPhysicalAddress(g_desc_mem);
@@ -317,6 +321,12 @@ bool dxb_net_init(const dxb_http_context_t *http_ctx) {
     cfg.TcpReceiveSize      = TCP_RX_BUF_SIZE;
     cfg.TcpSendSize         = TCP_TX_BUF_SIZE;
     cfg.TcpIdleMs           = 30000u;
+#if defined(CLONER_DEV) && CLONER_DEV
+    dxb_dev_init(http_ctx != nullptr ? http_ctx->handoff : nullptr,
+                 dxb_net_ip_str, pm_milliseconds, nullptr);
+    cfg.QueryPort           = DXB_DEV_UDP_PORT;
+    cfg.AnswerQuery         = dxb_dev_handle_udp;
+#endif
 
     /* Ensure NVNet PCI BAR0 & memory decode are active before quiescing host NIC DMA */
     uint32_t pci_ids = oxos::network::ReadCardPci(0x00u);
@@ -339,7 +349,11 @@ bool dxb_net_poll(void) {
 
     oxos::network::PollNetwork();
 
-    /* Accept any newly established TCP connection on :8080 */
+#if defined(CLONER_DEV) && CLONER_DEV
+    dxb_dev_poll(pm_milliseconds(), oxos::network::StopNetwork);
+#endif
+
+    /* Accept any newly established TCP connection on :80 */
     for (;;) {
         int32_t id = oxos::network::AcceptTcp();
         if (id < 0) {
@@ -377,6 +391,14 @@ bool dxb_net_poll(void) {
     if (changed) {
         g_last_state = st;
         dxb_memcpy(g_ip_text, cur_ip, sizeof(g_ip_text));
+        char msg[64];
+        dxb_strbuf_t sb;
+        dxb_sb_init(&sb, msg, sizeof(msg));
+        dxb_sb_puts(&sb, "net: state=");
+        dxb_sb_puts(&sb, dxb_net_status_str());
+        dxb_sb_puts(&sb, " ip=");
+        dxb_sb_puts(&sb, g_ip_text);
+        dxb_log_line(msg);
     }
     return changed;
 }

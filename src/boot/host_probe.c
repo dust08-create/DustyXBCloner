@@ -1,5 +1,7 @@
 #include "handoff.h"
 #include "xbox_krnl.h"
+#include "../storage/part_table.h"
+#include "../util/dev_log.h"
 #include "../util/mem.h"
 
 /* NV2A PCRTC_START register gives current display scanout offset in physical RAM */
@@ -109,6 +111,10 @@ void dxb_host_probe(oxos_handoff_block_t *out) {
 
     /* 6. Probe \Device\Harddisk0\Partition0 .. Partition14 */
     out->partition_count = 0;
+    uint8_t sector0[512];
+    bool have_sector0 = false;
+    dxb_memset(sector0, 0, sizeof(sector0));
+
     if (dxb_kernel_thunks.NtOpenFile != NULL &&
         dxb_kernel_thunks.NtDeviceIoControlFile != NULL &&
         dxb_kernel_thunks.NtClose != NULL) {
@@ -142,7 +148,7 @@ void dxb_host_probe(oxos_handoff_block_t *out) {
                 FILE_READ_DATA | SYNCHRONIZE,
                 &oa,
                 &iosb,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 FILE_SYNCHRONOUS_IO_NONALERT);
 
             if (st != STATUS_SUCCESS || h == NULL) {
@@ -161,17 +167,80 @@ void dxb_host_probe(oxos_handoff_block_t *out) {
                 NULL, 0u,
                 &pinfo, sizeof(pinfo));
 
-            dxb_kernel_thunks.NtClose(h);
-
-            pe->nt_status = st;
             if (st == STATUS_SUCCESS && pinfo.PartitionLength > 0) {
                 pe->starting_offset_bytes = (uint64_t)pinfo.StartingOffset;
                 pe->length_bytes          = (uint64_t)pinfo.PartitionLength;
                 pe->hidden_sectors        = pinfo.HiddenSectors;
                 pe->flags                |= OXOS_PART_FLAG_PRESENT | OXOS_PART_FLAG_READABLE;
+                pe->nt_status             = STATUS_SUCCESS;
                 out->partition_count++;
+            } else {
+                pe->nt_status = st;
+                if (idx == 0u) {
+                    /* Whole-disk fallback via IOCTL_DISK_GET_DRIVE_GEOMETRY */
+                    XBOX_DISK_GEOMETRY geom;
+                    dxb_memset(&geom, 0, sizeof(geom));
+                    dxb_memset(&iosb, 0, sizeof(iosb));
+                    NTSTATUS gst = dxb_kernel_thunks.NtDeviceIoControlFile(
+                        h, NULL, NULL, NULL,
+                        &iosb,
+                        IOCTL_DISK_GET_DRIVE_GEOMETRY,
+                        NULL, 0u,
+                        &geom, sizeof(geom));
+                    if (gst == STATUS_SUCCESS && geom.Cylinders > 0 && geom.BytesPerSector > 0u) {
+                        uint64_t total_bytes = (uint64_t)geom.Cylinders *
+                                               (uint64_t)geom.TracksPerCylinder *
+                                               (uint64_t)geom.SectorsPerTrack *
+                                               (uint64_t)geom.BytesPerSector;
+                        if (total_bytes > 0u) {
+                            pe->starting_offset_bytes = 0u;
+                            pe->length_bytes          = total_bytes;
+                            pe->hidden_sectors        = 0u;
+                            pe->flags                |= OXOS_PART_FLAG_PRESENT | OXOS_PART_FLAG_READABLE;
+                            pe->nt_status             = STATUS_SUCCESS;
+                            out->partition_count++;
+                        }
+                    }
+                }
+            }
+
+            /* Read sector 0 of Partition0 for LBA48/Cerbios ****PARTINFO**** fallback */
+            if (idx == 0u && dxb_kernel_thunks.NtReadFile != NULL) {
+                int64_t zero_off = 0;
+                dxb_memset(&iosb, 0, sizeof(iosb));
+                NTSTATUS rst = dxb_kernel_thunks.NtReadFile(
+                    h, NULL, NULL, NULL,
+                    &iosb, sector0, sizeof(sector0), &zero_off);
+                if (rst == STATUS_SUCCESS && iosb.Information >= sizeof(sector0)) {
+                    have_sector0 = true;
+                }
+            }
+
+            dxb_kernel_thunks.NtClose(h);
+        }
+
+        if (have_sector0) {
+            if (dxb_parse_xbox_parttable(sector0, out)) {
+                dxb_log_line("probe: parsed ****PARTINFO**** LBA48 table from Partition0 sector 0");
             }
         }
+    }
+
+    {
+        char log_line[96];
+        dxb_strbuf_t sb;
+        dxb_sb_init(&sb, log_line, sizeof(log_line));
+        dxb_sb_puts(&sb, "probe: ram=");
+        dxb_sb_put_u64(&sb, out->ram_total_bytes / (1024u * 1024u));
+        dxb_sb_puts(&sb, "MB eeprom=");
+        dxb_sb_puts(&sb, (out->flags & OXOS_HANDOFF_FLAG_EEPROM_OK) ? "ok" : "err");
+        dxb_sb_puts(&sb, " parts=");
+        dxb_sb_put_u64(&sb, out->partition_count);
+        dxb_sb_puts(&sb, " p1_st=0x");
+        dxb_sb_put_hex(&sb, (uint32_t)out->partitions[1].nt_status, 8);
+        dxb_sb_puts(&sb, " p2_st=0x");
+        dxb_sb_put_hex(&sb, (uint32_t)out->partitions[2].nt_status, 8);
+        dxb_log_line(log_line);
     }
 
     oxos_handoff_finalize(out);

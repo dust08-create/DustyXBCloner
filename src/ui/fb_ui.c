@@ -95,7 +95,11 @@ void dxb_ui_render_status(dxb_fb_t *fb,
 
     /* Top title banner */
     dxb_fb_rect(fb, 0, 0, fb->width, 48, COL_HEADER);
-    dxb_fb_draw_text(fb, 20, 16, "DustyXBCloner v0.1 (Slice 1 MVP)", COL_TEXT, COL_HEADER, 2);
+#if defined(CLONER_DEV) && CLONER_DEV
+    dxb_fb_draw_text(fb, 20, 16, "DustyXBCloner v0.1.4 [DEV :7722]", COL_TEXT, COL_HEADER, 2);
+#else
+    dxb_fb_draw_text(fb, 20, 16, "DustyXBCloner v0.1.4", COL_TEXT, COL_HEADER, 2);
+#endif
 
     /* Console & Handoff Info Panel */
     dxb_fb_rect(fb, 20, 64, fb->width - 40, 108, COL_PANEL);
@@ -123,15 +127,15 @@ void dxb_ui_render_status(dxb_fb_t *fb,
                      COL_PANEL, 1);
 
     dxb_sb_init(&sb, line, sizeof(line));
-    dxb_sb_puts(&sb, "HTTP Server (:8080): http://");
+    dxb_sb_puts(&sb, "Web UI (:80): http://");
     dxb_sb_puts(&sb, ip_str != NULL ? ip_str : "0.0.0.0");
-    dxb_sb_puts(&sb, ":8080  [");
+    dxb_sb_puts(&sb, "/  [");
     dxb_sb_puts(&sb, net_status != NULL ? net_status : "INIT");
     dxb_sb_putc(&sb, ']');
     dxb_fb_draw_text(fb, 32, 130, line, COL_TEXT, COL_PANEL, 1);
 
     dxb_fb_draw_text(fb, 32, 148,
-                     "Google Drive (Device Flow / drive.file): Wired in Web UI (Slice 3)",
+                     "mDNS: http://dustyxbcloner.local/   (GDrive Device Flow: Slice 3)",
                      COL_MUTED, COL_PANEL, 1);
 
     /* Partition Table Panel */
@@ -161,5 +165,13 @@ void dxb_ui_render_status(dxb_fb_t *fb,
     }
     if (shown == 0u) {
         dxb_fb_draw_text(fb, 32, 224, "No partitions reported by host kernel.", COL_WARN, COL_PANEL, 1);
+        dxb_sb_init(&sb, line, sizeof(line));
+        dxb_sb_puts(&sb, "Diag NTSTATUS: P0=0x");
+        dxb_sb_put_hex(&sb, (uint32_t)handoff->partitions[0].nt_status, 8);
+        dxb_sb_puts(&sb, " P1=0x");
+        dxb_sb_put_hex(&sb, (uint32_t)handoff->partitions[1].nt_status, 8);
+        dxb_sb_puts(&sb, " P2=0x");
+        dxb_sb_put_hex(&sb, (uint32_t)handoff->partitions[2].nt_status, 8);
+        dxb_fb_draw_text(fb, 32, 244, line, COL_MUTED, COL_PANEL, 1);
     }
 }

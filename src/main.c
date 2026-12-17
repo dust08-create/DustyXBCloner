@@ -3,6 +3,7 @@
 #include "ui/fb_ui.h"
 #include "net/http_server.h"
 #include "net/net_iface.h"
+#include "util/dev_log.h"
 #include "util/mem.h"
 
 #define NV2A_REGS_BASE          0xFD000000u
@@ -158,6 +159,13 @@ static bool dxb_display_init(void) {
 }
 
 void dxb_main(void) {
+    dxb_log_reset();
+#if defined(CLONER_DEV) && CLONER_DEV
+    dxb_log_line("boot: DustyXBCloner v0.1.4-dev (HTTP :80, mDNS, UDP :7722)");
+#else
+    dxb_log_line("boot: DustyXBCloner v0.1.4 (HTTP :80, mDNS)");
+#endif
+
     /* Breadcrumb 1: Solid ORANGE LED — proves _start & dxb_main executed */
     dxb_led_set(0xFFu);
 

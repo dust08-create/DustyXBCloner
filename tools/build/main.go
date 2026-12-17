@@ -15,9 +15,11 @@ var targetSources = []string{
 	"src/boot/host_probe.c",
 	"src/boot/oxos_switch.c",
 	"src/util/mem.c",
+	"src/util/dev_log.c",
 	"src/util/libc_shim.c",
 	"src/format/oxb_format.c",
 	"src/format/oxb_sync.c",
+	"src/storage/part_table.c",
 	"src/storage/part_reader.c",
 	"src/ui/fb_ui.c",
 	"src/net/http_server.c",
@@ -27,6 +29,10 @@ var targetSources = []string{
 	"third_party/oxos_net/network/ip.cpp",
 	"third_party/oxos_net/network/mdns.cpp",
 	"third_party/oxos_net/network/tcp.cpp",
+}
+
+var devOnlySources = []string{
+	"src/dev/dev_ctl.c",
 }
 
 func findTool(toolchainBin, name string) (string, error) {
@@ -62,10 +68,19 @@ func runCmd(name string, args ...string) error {
 
 func main() {
 	repoRoot := flag.String("root", ".", "Repository root directory")
-	outPath := flag.String("out", "build/DustyXBCloner.xbe", "Output .xbe path")
+	outPath := flag.String("out", "", "Output .xbe path (default: build/DustyXBCloner.xbe or build/DustyXBCloner-dev.xbe with -dev)")
+	devMode := flag.Bool("dev", false, "Build dev variant (CLONER_DEV=1) with UDP :7722 remote control/relaunch")
 	toolchainBin := flag.String("toolchain", os.Getenv("TOOLCHAIN_BIN"), "Path to i686-elf toolchain bin directory")
 	kernelBin := flag.String("kernel", "", "Optional OXOS H7KRNL binary to embed as section")
 	flag.Parse()
+
+	if *outPath == "" {
+		if *devMode {
+			*outPath = "build/DustyXBCloner-dev.xbe"
+		} else {
+			*outPath = "build/DustyXBCloner.xbe"
+		}
+	}
 
 	absRoot, err := filepath.Abs(*repoRoot)
 	if err != nil {
@@ -90,7 +105,17 @@ func main() {
 	}
 
 	buildDir := filepath.Join(absRoot, "build")
-	objDir := filepath.Join(buildDir, "obj")
+	objSub := "obj"
+	elfName := "DustyXBCloner.elf"
+	devDefine := "-DCLONER_DEV=0"
+	sources := append([]string(nil), targetSources...)
+	if *devMode {
+		objSub = "obj-dev"
+		elfName = "DustyXBCloner-dev.elf"
+		devDefine = "-DCLONER_DEV=1"
+		sources = append(sources, devOnlySources...)
+	}
+	objDir := filepath.Join(buildDir, objSub)
 	if err := os.MkdirAll(objDir, 0o755); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
@@ -111,6 +136,7 @@ func main() {
 		"-Wextra",
 		"-Werror",
 		"-std=c11",
+		devDefine,
 		"-I" + filepath.Join(absRoot, "src"),
 	}
 
@@ -129,12 +155,13 @@ func main() {
 		"-fno-builtin",
 		"-Os",
 		"-std=c++20",
+		devDefine,
 		"-I" + filepath.Join(absRoot, "src"),
 		"-I" + filepath.Join(absRoot, "third_party", "oxos_net"),
 	}
 
 	var objs []string
-	for _, rel := range targetSources {
+	for _, rel := range sources {
 		src := filepath.Join(absRoot, filepath.FromSlash(rel))
 		objName := strings.NewReplacer("/", "_", "\\", "_", ".", "_").Replace(rel) + ".o"
 		obj := filepath.Join(objDir, objName)
@@ -158,7 +185,7 @@ func main() {
 		objs = append(objs, obj)
 	}
 
-	elfPath := filepath.Join(buildDir, "DustyXBCloner.elf")
+	elfPath := filepath.Join(buildDir, elfName)
 	ldScript := filepath.Join(absRoot, "src", "boot", "linker.ld")
 	ldArgs := append([]string{"-m", "elf_i386", "-T", ldScript, "-nostdlib", "-o", elfPath}, objs...)
 	if err := runCmd(ld, ldArgs...); err != nil {
