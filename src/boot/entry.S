@@ -40,15 +40,19 @@ dxb_kernel_thunks:
     .long 0x8000002D  /* 45:  HalReadSMBusValue */
     .long 0x80000031  /* 49:  HalReturnToFirmware */
     .long 0x80000097  /* 151: KeStallExecutionProcessor */
+    .long 0x800000A4  /* 164: LaunchDataPage */
     .long 0x800000A6  /* 166: MmAllocateContiguousMemoryEx */
     .long 0x800000AB  /* 171: MmFreeContiguousMemory */
     .long 0x800000AD  /* 173: MmGetPhysicalAddress */
     .long 0x800000B1  /* 177: MmMapIoSpace */
+    .long 0x800000B2  /* 178: MmPersistContiguousMemory */
     .long 0x800000B5  /* 181: MmQueryStatistics */
     .long 0x800000BB  /* 187: NtClose */
+    .long 0x800000BE  /* 190: NtCreateFile */
     .long 0x800000C4  /* 196: NtDeviceIoControlFile */
     .long 0x800000CA  /* 202: NtOpenFile */
     .long 0x800000DB  /* 219: NtReadFile */
+    .long 0x800000EC  /* 236: NtWriteFile */
     .long 0x80000144  /* 324: XboxKrnlVersion */
     .long 0x80000146  /* 326: XeImageFileName */
     .long 0x00000000  /* Terminator */

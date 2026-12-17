@@ -4,8 +4,11 @@
 
 #include "boot/handoff.h"
 #include "boot/oxos_switch.h"
+#include "dev/dev_ctl.h"
 #include "format/oxb_format.h"
 #include "net/http_server.h"
+#include "storage/part_table.h"
+#include "util/dev_log.h"
 #include "util/mem.h"
 
 static int g_failures = 0;
@@ -257,11 +260,194 @@ static void test_null_guards_and_oxos_switch(void) {
     ASSERT_TRUE(memcmp(ho + 0x290, "OXKE", 4) == 0);
 }
 
+static void put_le32_host(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void test_part_table_parser(void) {
+    uint8_t sec0[512];
+    dxb_memset(sec0, 0, sizeof(sec0));
+    oxos_handoff_block_t h;
+    dxb_memset(&h, 0, sizeof(h));
+
+    /* Without magic must return false */
+    ASSERT_TRUE(!dxb_parse_xbox_parttable(sec0, &h));
+    ASSERT_EQ_INT(h.partition_count, 0);
+
+    /* Populate valid Cerbios/LBA48 ****PARTINFO**** table with E:, C:, F:, G: */
+    dxb_memcpy(sec0, XBOX_PARTINFO_MAGIC, XBOX_PARTINFO_MAGIC_LEN);
+    /* Entry 0 -> Partition1 (E:) */
+    uint8_t *e1 = sec0 + XBOX_PARTINFO_OFF + 0u * 32u;
+    put_le32_host(e1 + 16u, XBOX_PARTFLAG_IN_USE);
+    put_le32_host(e1 + 20u, 0x002AFA00u);
+    put_le32_host(e1 + 24u, 0x0098F800u);
+    /* Entry 1 -> Partition2 (C:) */
+    uint8_t *e2 = sec0 + XBOX_PARTINFO_OFF + 1u * 32u;
+    put_le32_host(e2 + 16u, XBOX_PARTFLAG_IN_USE);
+    put_le32_host(e2 + 20u, 0x001B5800u);
+    put_le32_host(e2 + 24u, 0x000FA000u);
+    /* Entry 5 -> Partition6 (F:) */
+    uint8_t *e6 = sec0 + XBOX_PARTINFO_OFF + 5u * 32u;
+    put_le32_host(e6 + 16u, XBOX_PARTFLAG_IN_USE);
+    put_le32_host(e6 + 20u, 0x00EE8AB0u);
+    put_le32_host(e6 + 24u, 0x04000000u);
+
+    ASSERT_TRUE(dxb_parse_xbox_parttable(sec0, &h));
+    ASSERT_EQ_INT(h.partition_count, 3);
+    ASSERT_TRUE((h.partitions[1].flags & OXOS_PART_FLAG_PRESENT) != 0u);
+    ASSERT_TRUE((h.partitions[2].flags & OXOS_PART_FLAG_PRESENT) != 0u);
+    ASSERT_TRUE((h.partitions[6].flags & OXOS_PART_FLAG_EXTENDED) != 0u);
+    ASSERT_EQ_INT(h.partitions[2].starting_offset_bytes, (uint64_t)0x001B5800ULL * 512ULL);
+    ASSERT_EQ_INT(h.partitions[2].length_bytes, (uint64_t)0x000FA000ULL * 512ULL);
+}
+
+static uint8_t  g_mock_file[2048];
+static uint32_t g_mock_file_len = 0;
+static char     g_mock_created_path[256];
+static char     g_mock_relaunch_spec[256];
+static bool     g_mock_relaunched = false;
+static bool     g_mock_pre_hook = false;
+static uint32_t g_mock_now_ms = 1000u;
+
+static const char *mock_get_ip(void) { return "192.168.12.215"; }
+static uint32_t    mock_now_ms(void) { return g_mock_now_ms; }
+
+static int32_t mock_file_create(const char *path, void **out_h) {
+    dxb_memset(g_mock_file, 0, sizeof(g_mock_file));
+    g_mock_file_len = 0;
+    size_t n = dxb_strlen(path);
+    if (n >= sizeof(g_mock_created_path)) n = sizeof(g_mock_created_path) - 1u;
+    dxb_memcpy(g_mock_created_path, path, n);
+    g_mock_created_path[n] = '\0';
+    *out_h = (void *)0x1234;
+    return 0;
+}
+
+static int32_t mock_file_write(void *h, uint32_t off, const uint8_t *data, uint32_t len, uint32_t *written) {
+    (void)h;
+    if (off + len > sizeof(g_mock_file)) return -1;
+    dxb_memcpy(g_mock_file + off, data, len);
+    if (off + len > g_mock_file_len) g_mock_file_len = off + len;
+    *written = len;
+    return 0;
+}
+
+static void mock_file_close(void *h) { (void)h; }
+
+static void mock_relaunch(const char *spec) {
+    size_t n = dxb_strlen(spec);
+    if (n >= sizeof(g_mock_relaunch_spec)) n = sizeof(g_mock_relaunch_spec) - 1u;
+    dxb_memcpy(g_mock_relaunch_spec, spec, n);
+    g_mock_relaunch_spec[n] = '\0';
+    g_mock_relaunched = true;
+}
+
+static void mock_pre_hook(void) { g_mock_pre_hook = true; }
+
+static void test_dev_ctl_and_log(void) {
+    dxb_log_reset();
+    dxb_log_line("boot: test line 1");
+    dxb_log_line("probe: test line 2");
+    char tail[128];
+    size_t n = dxb_log_read(0u, tail, sizeof(tail) - 1u);
+    tail[n] = '\0';
+    ASSERT_TRUE(strstr(tail, "boot: test line 1") != NULL);
+    ASSERT_TRUE(strstr(tail, "probe: test line 2") != NULL);
+
+    oxos_handoff_block_t h;
+    populate_mock_handoff(&h);
+
+    char fpath[256], lspec[256];
+    dxb_dev_build_paths(h.launch_path, fpath, sizeof(fpath), lspec, sizeof(lspec));
+    ASSERT_TRUE(strcmp(fpath, "\\Device\\Harddisk0\\Partition1\\Apps\\DustyXBCloner\\cloner_dev.xbe") == 0);
+    ASSERT_TRUE(strcmp(lspec, "\\Device\\Harddisk0\\Partition1\\Apps\\DustyXBCloner;cloner_dev.xbe") == 0);
+
+    dxb_dev_ops_t ops;
+    ops.file_create = mock_file_create;
+    ops.file_write  = mock_file_write;
+    ops.file_close  = mock_file_close;
+    ops.relaunch    = mock_relaunch;
+    ops.now_ms      = mock_now_ms;
+    g_mock_relaunched = false;
+    g_mock_pre_hook   = false;
+    dxb_dev_init(&h, mock_get_ip, mock_now_ms, &ops);
+
+    uint8_t req[1200], ans[1400];
+
+    /* 1. STATUS */
+    req[0] = 'D'; req[1] = 'X'; req[2] = 'B'; req[3] = 'C';
+    req[4] = DXB_DEV_CMD_STATUS; req[5] = 0; req[6] = 7; req[7] = 0;
+    uint32_t an = dxb_dev_handle_udp(req, 8u, ans, sizeof(ans));
+    ASSERT_TRUE(an > 16u);
+    ASSERT_EQ_INT(ans[4], DXB_DEV_CMD_STATUS | 0x80u);
+    ASSERT_EQ_INT(ans[5], DXB_DEV_ST_OK);
+    ans[an] = '\0';
+    ASSERT_TRUE(strstr((const char *)(ans + 8), "\"http_port\":80") != NULL);
+    ASSERT_TRUE(strstr((const char *)(ans + 8), "\"ip\":\"192.168.12.215\"") != NULL);
+    ASSERT_TRUE(strstr((const char *)(ans + 8), "\"partition_count\":4") != NULL);
+
+    /* 2. LOGS */
+    req[4] = DXB_DEV_CMD_LOGS; req[6] = 8; req[7] = 0;
+    put_le32_host(req + 8u, 0u);
+    an = dxb_dev_handle_udp(req, 12u, ans, sizeof(ans));
+    ASSERT_TRUE(an > 18u);
+    ASSERT_EQ_INT(ans[5], DXB_DEV_ST_OK);
+    ans[an] = '\0';
+    ASSERT_TRUE(strstr((const char *)(ans + 18), "boot: test line 1") != NULL);
+
+    /* 3. PUT fake XBE (128 bytes starting with "XBEH") */
+    uint8_t fake_xbe[128];
+    dxb_memset(fake_xbe, 0x5A, sizeof(fake_xbe));
+    fake_xbe[0] = 'X'; fake_xbe[1] = 'B'; fake_xbe[2] = 'E'; fake_xbe[3] = 'H';
+    uint32_t crc = oxos_crc32(fake_xbe, sizeof(fake_xbe));
+
+    req[4] = DXB_DEV_CMD_PUT_BEGIN; req[6] = 9; req[7] = 0;
+    put_le32_host(req + 8u, sizeof(fake_xbe));
+    put_le32_host(req + 12u, crc);
+    an = dxb_dev_handle_udp(req, 16u, ans, sizeof(ans));
+    ASSERT_EQ_INT(an, 12u);
+    ASSERT_EQ_INT(ans[5], DXB_DEV_ST_OK);
+
+    req[4] = DXB_DEV_CMD_PUT_CHUNK; req[6] = 10; req[7] = 0;
+    put_le32_host(req + 8u, 0u);
+    req[12] = (uint8_t)sizeof(fake_xbe); req[13] = 0;
+    dxb_memcpy(req + 14u, fake_xbe, sizeof(fake_xbe));
+    an = dxb_dev_handle_udp(req, 14u + sizeof(fake_xbe), ans, sizeof(ans));
+    ASSERT_EQ_INT(an, 20u);
+    ASSERT_EQ_INT(ans[5], DXB_DEV_ST_OK);
+
+    req[4] = DXB_DEV_CMD_PUT_END; req[6] = 11; req[7] = 0;
+    put_le32_host(req + 8u, sizeof(fake_xbe));
+    put_le32_host(req + 12u, crc);
+    an = dxb_dev_handle_udp(req, 16u, ans, sizeof(ans));
+    ASSERT_EQ_INT(an, 16u);
+    ASSERT_EQ_INT(ans[5], DXB_DEV_ST_OK);
+    ASSERT_EQ_INT(g_mock_file_len, sizeof(fake_xbe));
+    ASSERT_TRUE(memcmp(g_mock_file, fake_xbe, sizeof(fake_xbe)) == 0);
+
+    /* 4. RELAUNCH schedules for +150ms and executes on poll */
+    req[4] = DXB_DEV_CMD_RELAUNCH; req[6] = 12; req[7] = 0;
+    an = dxb_dev_handle_udp(req, 8u, ans, sizeof(ans));
+    ASSERT_EQ_INT(an, 8u);
+    ASSERT_EQ_INT(ans[5], DXB_DEV_ST_OK);
+    ASSERT_TRUE(!dxb_dev_poll(1100u, mock_pre_hook));
+    ASSERT_TRUE(!g_mock_relaunched);
+    ASSERT_TRUE(dxb_dev_poll(1150u, mock_pre_hook));
+    ASSERT_TRUE(g_mock_pre_hook);
+    ASSERT_TRUE(g_mock_relaunched);
+    ASSERT_TRUE(strcmp(g_mock_relaunch_spec, "\\Device\\Harddisk0\\Partition1\\Apps\\DustyXBCloner;cloner_dev.xbe") == 0);
+}
+
 int main(void) {
     test_handoff_and_eeprom();
     test_oxc_headers_and_manifest();
     test_http_routing();
     test_null_guards_and_oxos_switch();
+    test_part_table_parser();
+    test_dev_ctl_and_log();
 
     if (g_failures != 0) {
         fprintf(stderr, "Host C unit tests FAILED (%d failures)\n", g_failures);

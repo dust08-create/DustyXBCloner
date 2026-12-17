@@ -10,7 +10,8 @@
 extern "C" {
 #endif
 
-#define DXB_HTTP_PORT           8080u
+#define DXB_HTTP_PORT           80u
+#define DXB_MDNS_HOSTNAME       "DustyXBCloner"
 #define DXB_HTTP_METHOD_MAX     16u
 #define DXB_HTTP_PATH_MAX       192u
 #define DXB_HTTP_QUERY_MAX      192u
