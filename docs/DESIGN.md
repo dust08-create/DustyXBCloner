@@ -278,3 +278,15 @@ DustyXBCloner/
 | **MVP Slice 2** | **`oxb-v1` Format + LZ4/Sparse + Safe HTTP Restore** | Implement 4 MiB SHA-256-verified `.oxc` segments, block zero-skipping, FATX free-cluster skipping, LZ4 compression, embedded browser Web UI, and `PUT` restore with verify-before-write + `L+R+START` guard. **Test:** Back up `C:` and `E:`, intentionally corrupt a test file on `E:`, restore from browser, verify bit-exact recovery. |
 | **MVP Slice 3** | **Direct Google Drive Backup & Restore** | Add SNTP clock sync, mbedTLS 3.6 TLS 1.3 (`ChaCha20-Poly1305`), OAuth Device Flow (`drive.file`) with on-screen QR code, 4 MiB `uploadType=resumable` streaming into 256 MiB `.oxc` volumes, disconnect resume, and Drive restore. **Test:** Unplug Ethernet mid-upload, plug back in, confirm `308 Resume Incomplete` resumes cleanly and restores `C:` from Drive. |
 | **MVP Slice 4** | **SMB2/3 Client + 2 TB+ Bare-Metal Polish** | Integrate `libsmb2` (NTLMv2 + Windows 11 24H2 signing) for controller-only NAS/PC backups, mDNS (`DustyXBCloner.local`), 128 MB RAM ring-buffer scaling, local resume checkpointing, and blank-HDD / corrupted `F:`/`G:` bare-metal recovery wizard. |
+
+### 5.5 Slice 2 Incremental Sync (Implemented Core)
+
+The block-hashed incremental sync protocol built on the format above —
+64 KiB blocks, SHA-256 two-level segment/block hash tables, LZ4/sparse
+segment payload framing, single-block `OBK1` transfer records, the
+`/sync` browser UI, and the Drive/local commit rules — is specified in
+[`OXB_V1_SYNC.md`](OXB_V1_SYNC.md) and implemented in
+`src/format/oxb_sync.{h,c}` with host tests in
+`tests/host/test_oxb_sync.c`. Remaining Slice 2 integration is wiring
+the specified segment/block data endpoints to the socket/ATA transport.
+

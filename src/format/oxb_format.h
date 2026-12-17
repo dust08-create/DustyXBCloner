@@ -83,6 +83,26 @@ size_t oxb_serialize_manifest_json(const oxos_handoff_block_t *handoff,
                                    char *out_buf,
                                    size_t out_cap);
 
+/*
+ * oxb-v1 incremental sync constants (docs/OXB_V1_SYNC.md).
+ * Two-level hash table: a streamed per-segment SHA-256 table, then a
+ * 64-entry per-block SHA-256 table only for segments that changed.
+ * A flat per-block table for a 2 TB partition would be ~1 GiB; the
+ * segment table for the same partition is 20 MiB and is streamed in
+ * chunks, so neither side ever holds it whole in RAM.
+ */
+#define OXB_SYNC_BLOCK_BYTES        OXC_BLOCK_SIZE        /* 64 KiB */
+#define OXB_SYNC_SEGMENT_BYTES      OXC_SEGMENT_RAW_MAX   /* 4 MiB */
+#define OXB_SYNC_HASH_ALG_SHA256    1u
+#define OXB_SYNC_SEGMENT_RECORD_SIZE 40u /* sha256_raw[32] + zero_mask u64le */
+#define OXB_SYNC_BLOCK_TABLE_SIZE   (OXC_BLOCKS_PER_SEGMENT * 32u) /* 2048 */
+
+/* Serialize the /api/v1/sync/descriptor JSON for a backup scope. */
+size_t oxb_serialize_sync_descriptor_json(const oxos_handoff_block_t *handoff,
+                                          const char *scope,
+                                          char *out_buf,
+                                          size_t out_cap);
+
 /* Format 256-byte EEPROM summary (CRC32 + MAC bytes at offset 0x40..0x45) */
 uint32_t oxb_eeprom_crc32(const uint8_t eeprom[OXOS_EEPROM_SIZE]);
 

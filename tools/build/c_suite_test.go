@@ -63,3 +63,47 @@ func TestHostCUnitSuite(t *testing.T) {
 	}
 	t.Logf("%s", string(out))
 }
+
+func TestHostOxbSyncSuite(t *testing.T) {
+	cc, err := findHostCC()
+	if err != nil {
+		t.Skip("no host C compiler (HOST_CC/CC/gcc/clang) found on PATH")
+	}
+
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+
+	outBin := filepath.Join(t.TempDir(), "test_oxb_sync")
+	if runtime.GOOS == "windows" {
+		outBin += ".exe"
+	}
+
+	args := []string{
+		"-std=c11",
+		"-O2",
+		"-Wall",
+		"-Wextra",
+		"-Werror",
+		"-I" + filepath.Join(repoRoot, "src"),
+		filepath.Join(repoRoot, "tests", "host", "test_oxb_sync.c"),
+		filepath.Join(repoRoot, "src", "format", "oxb_sync.c"),
+		filepath.Join(repoRoot, "src", "format", "oxb_format.c"),
+		filepath.Join(repoRoot, "src", "boot", "oxos_switch.c"),
+		filepath.Join(repoRoot, "src", "util", "mem.c"),
+		"-o", outBin,
+	}
+
+	cmd := exec.Command(cc, args...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("compile oxb_sync host tests failed (%v):\n%s", err, string(out))
+	}
+
+	run := exec.Command(outBin)
+	out, err := run.CombinedOutput()
+	if err != nil {
+		t.Fatalf("oxb_sync host tests failed (%v):\n%s", err, string(out))
+	}
+	t.Logf("%s", string(out))
+}

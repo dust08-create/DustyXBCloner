@@ -8,7 +8,7 @@ Standalone Original Xbox Drive Backup & Restore `.xbe` powered by an embedded **
 - **Controller-only SMB2/3 option:** Optional `libsmb2` client for pushing/pulling directly to Windows shares, Linux Samba, or home NAS.
 - **Safe & 64 MB friendly:** Runs 100% from RAM (~26.4 MB active footprint) after switching to embedded OXOS + adopting the host kernel's partition table, with LZ4 + sparse zero-skipping and pre-write SHA-256 verification.
 
-See [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture, 64 MB memory budget, and 4-slice MVP roadmap.
+See [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture, 64 MB memory budget, and 4-slice MVP roadmap, and [`docs/OXB_V1_SYNC.md`](docs/OXB_V1_SYNC.md) for the Slice 2 block-hashed incremental sync protocol (64 KiB blocks, SHA-256 segment/block tables, LZ4 + sparse zero-skip; browser UI at `/sync`).
 
 ## Building & Testing
 
