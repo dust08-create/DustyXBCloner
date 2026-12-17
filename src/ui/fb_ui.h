@@ -35,6 +35,17 @@ bool dxb_fb_draw_qr(dxb_fb_t *fb, const dxb_qr_t *qr, uint32_t x, uint32_t y,
 bool dxb_ui_render_gdrive_auth(dxb_fb_t *fb, const char *user_code,
                                const char *verification_url);
 
+/* Render live Google Drive backup progress & throughput (MB/s) on TV. */
+void dxb_ui_render_gdrive_progress(dxb_fb_t *fb,
+                                   const char *state_label,
+                                   const char *part_label,
+                                   uint64_t bytes_done,
+                                   uint64_t bytes_total,
+                                   uint32_t mb_per_sec_x100,
+                                   uint64_t blocks_uploaded,
+                                   uint64_t blocks_deduped,
+                                   uint64_t blocks_zero);
+
 /* Render the main DustyXBCloner Slice 1 status dashboard */
 void dxb_ui_render_status(dxb_fb_t *fb,
                           const oxos_handoff_block_t *handoff,

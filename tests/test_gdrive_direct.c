@@ -5,6 +5,10 @@
 
 #include "net/tls_client.h"
 #include "net/gdrive_client.h"
+#include "net/tls_bearssl.h"
+#include "net/gdrive_store.h"
+#include "net/gdrive_service.h"
+#include "net/http_server.h"
 #include "ui/qr.h"
 #include "ui/fb_ui.h"
 
@@ -209,7 +213,7 @@ static int mock_https_request(void *user, const dxb_https_req_t *req, dxb_https_
         strcmp(req->method, "POST") == 0) {
         assert(strstr(m->last_body, "xbox_backup.oxb") != NULL ||
                strstr(m->last_body, "console.json") != NULL ||
-               strstr(m->last_body, ".oxc") != NULL);
+               strstr(m->last_body, ".oxc") != NULL || strstr(m->last_body, "manifest.json") != NULL);
         resp->status_code = 200;
         copy_str(resp->location, sizeof(resp->location),
                  "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=sess_777");
@@ -807,6 +811,239 @@ static void test_console_layout_and_dedup(void) {
     assert(strcmp(entries[2].id, "a") == 0);
 }
 
+
+typedef struct {
+    char    oauth_path[DXB_GDRIVE_PATH_MAX];
+    uint8_t oauth_data[DXB_GDRIVE_FILE_IO_MAX];
+    size_t  oauth_len;
+    char    token_path[DXB_GDRIVE_PATH_MAX];
+    uint8_t token_data[DXB_GDRIVE_FILE_IO_MAX];
+    size_t  token_len;
+} mock_fs_t;
+
+static int mock_fs_read(void *user, const char *path, uint8_t *buf, size_t cap, size_t *out_len) {
+    mock_fs_t *fs = (mock_fs_t *)user;
+    if (strcmp(path, fs->oauth_path) == 0 && fs->oauth_len > 0 && fs->oauth_len <= cap) {
+        memcpy(buf, fs->oauth_data, fs->oauth_len);
+        *out_len = fs->oauth_len;
+        return 0;
+    }
+    if (strcmp(path, fs->token_path) == 0 && fs->token_len > 0 && fs->token_len <= cap) {
+        memcpy(buf, fs->token_data, fs->token_len);
+        *out_len = fs->token_len;
+        return 0;
+    }
+    *out_len = 0;
+    return -1;
+}
+
+static int mock_fs_write(void *user, const char *path, const uint8_t *buf, size_t len) {
+    mock_fs_t *fs = (mock_fs_t *)user;
+    if (strstr(path, "oauth.json") != NULL && len <= sizeof(fs->oauth_data)) {
+        copy_str(fs->oauth_path, sizeof(fs->oauth_path), path);
+        memcpy(fs->oauth_data, buf, len);
+        fs->oauth_len = len;
+        return 0;
+    }
+    if (strstr(path, "token.json") != NULL && len <= sizeof(fs->token_data)) {
+        copy_str(fs->token_path, sizeof(fs->token_path), path);
+        memcpy(fs->token_data, buf, len);
+        fs->token_len = len;
+        return 0;
+    }
+    return -1;
+}
+
+static uint32_t g_test_clock_ms = 1000u;
+static uint32_t test_now_ms(void) {
+    return g_test_clock_ms;
+}
+
+typedef struct {
+    uint8_t *data;
+    size_t   len;
+} mock_part_t;
+
+static bool mock_part_read_at(void *user, uint64_t offset, uint8_t *dst, uint32_t len) {
+    mock_part_t *p = (mock_part_t *)user;
+    if (offset + len > p->len) {
+        return false;
+    }
+    memcpy(dst, p->data + offset, len);
+    g_test_clock_ms += 250u; /* simulate 250 ms per 64 KiB block */
+    return true;
+}
+
+static void test_bearssl_helpers_and_store(void) {
+    assert(sizeof(dxb_bearssl_ctx_t) <= DXB_BEARSSL_STATIC_BUDGET);
+    assert(dxb_tls_trust_anchor_count() == 3u);
+
+    /* Unix epoch -> BearSSL (days, secs) */
+    uint32_t days = 0, secs = 0;
+    dxb_tls_unix_to_bearssl_time(0u, &days, &secs);
+    assert(days == 719528u && secs == 0u);
+    dxb_tls_unix_to_bearssl_time(20804ULL * 86400ULL + 1234ULL, &days, &secs);
+    assert(days == 719528u + 20804u && secs == 1234u);
+
+    /* Entropy seed generation */
+    uint8_t e1[32], e2[32];
+    const uint8_t conf[6] = {0x00, 0x50, 0xF2, 0x11, 0x22, 0x33};
+    dxb_tls_gather_entropy(e1, conf, sizeof(conf));
+    dxb_tls_gather_entropy(e2, conf, sizeof(conf));
+    assert(memcmp(e1, e2, 32) != 0);
+
+    /* Rename-safe launch path resolution */
+    char resolved[DXB_GDRIVE_PATH_MAX];
+    assert(dxb_gdrive_resolve_launch_path(
+        "\\Device\\Harddisk0\\Partition1\\Apps\\RenamedCloner\\default.xbe",
+        "oauth.json", resolved, sizeof(resolved)));
+    assert(strcmp(resolved, "\\Device\\Harddisk0\\Partition1\\Apps\\RenamedCloner\\oauth.json") == 0);
+    assert(dxb_gdrive_resolve_launch_path(NULL, "token.json", resolved, sizeof(resolved)));
+    assert(strcmp(resolved, "\\??\\D:\\token.json") == 0);
+    assert(!dxb_gdrive_resolve_launch_path("D:\\Cloner\\default.xbe", "../evil.json", resolved, sizeof(resolved)));
+
+    /* oauth.json serialize/parse + mock FS round-trip */
+    mock_fs_t fs;
+    memset(&fs, 0, sizeof(fs));
+    dxb_file_io_ops_t io = { mock_fs_read, mock_fs_write };
+    dxb_gdrive_creds_t creds, loaded;
+    memset(&creds, 0, sizeof(creds));
+    copy_str(creds.client_id, sizeof(creds.client_id), "sample-tv-client.apps.googleusercontent.com");
+    copy_str(creds.client_secret, sizeof(creds.client_secret), "sample-secret-value");
+
+    const char *lp = "\\Device\\Harddisk0\\Partition1\\Apps\\MyFolder\\default.xbe";
+    assert(dxb_gdrive_store_save_oauth(lp, &io, &fs, &creds));
+    assert(dxb_gdrive_store_load_oauth(lp, &io, &fs, &loaded));
+    assert(strcmp(loaded.client_id, creds.client_id) == 0);
+    assert(strcmp(loaded.client_secret, creds.client_secret) == 0);
+
+    /* Reject missing client_id */
+    assert(!dxb_gdrive_oauth_parse_json("{\"client_secret\":\"only\"}", 24, &loaded));
+
+    /* Throughput calculation */
+    assert(dxb_calc_mb_per_sec_x100(0, 1000) == 0);
+    assert(dxb_calc_mb_per_sec_x100(1048576ULL * 5ULL, 1000u) == 500u); /* 5.00 MB/s */
+    char rate[16];
+    assert(dxb_format_mb_per_sec(525u, rate, sizeof(rate)) == 4u);
+    assert(strcmp(rate, "5.25") == 0);
+}
+
+static void test_gdrive_service_http_and_backup_flow(void) {
+    static dxb_gdrive_service_t svc;
+    static uint32_t fb_pixels[640 * 480];
+    static uint8_t part_img[OXC_BLOCK_SIZE * 3u];
+    memset(part_img, 0, sizeof(part_img));
+    /* Block 0: all zero (sparse skip) */
+    /* Block 1: compressible pattern */
+    memset(part_img + OXC_BLOCK_SIZE, 0x42, OXC_BLOCK_SIZE);
+    /* Block 2: same pattern (uploaded or deduped) */
+    for (size_t i = 0; i < OXC_BLOCK_SIZE; i++) {
+        part_img[OXC_BLOCK_SIZE * 2u + i] = (uint8_t)(i & 0xFFu);
+    }
+
+    oxos_handoff_block_t h;
+    memset(&h, 0, sizeof(h));
+    h.ram_total_bytes = 64u * 1024u * 1024u;
+    h.krnl_major = 1; h.krnl_minor = 0; h.krnl_build = 5838; h.krnl_qfe = 1;
+    copy_str(h.launch_path, sizeof(h.launch_path), "D:\\CustomFolder\\default.xbe");
+    memset(h.eeprom, 0x3C, sizeof(h.eeprom));
+    h.partitions[2].partition_index = 2u;
+    h.partitions[2].flags = OXOS_PART_FLAG_PRESENT | OXOS_PART_FLAG_READABLE;
+    h.partitions[2].length_bytes = sizeof(part_img);
+
+    mock_https_t mock;
+    memset(&mock, 0, sizeof(mock));
+    mock.quota_json = "{\"storageQuota\":{\"limit\":\"16106127360\",\"usage\":\"1048576\"}}";
+    dxb_https_ops_t https_ops = { .request = mock_https_request };
+
+    mock_fs_t fs;
+    memset(&fs, 0, sizeof(fs));
+    dxb_file_io_ops_t io = { mock_fs_read, mock_fs_write };
+
+    g_test_clock_ms = 1000u;
+    dxb_gdrive_svc_init(&svc, &h, NULL, NULL, &https_ops, &mock, &io, &fs, test_now_ms);
+    assert(svc.state == DXB_GD_SVC_UNCONFIGURED);
+
+    dxb_http_context_t hctx;
+    memset(&hctx, 0, sizeof(hctx));
+    hctx.handoff = &h;
+    hctx.ip_str  = "192.168.1.99";
+    hctx.gdrive  = &svc;
+
+    dxb_http_request_t req;
+    dxb_http_response_t resp;
+    char scratch[2048];
+
+    /* 1. POST /api/v1/gdrive/oauth */
+    const char *oauth_req =
+        "POST /api/v1/gdrive/oauth HTTP/1.1\r\n"
+        "Host: xbox\r\n"
+        "Content-Length: 60\r\n\r\n"
+        "{\"client_id\":\"test-client-id\",\"client_secret\":\"test-sec\"}";
+    assert(dxb_http_parse_request(oauth_req, strlen(oauth_req), &req));
+    dxb_http_route(&hctx, &req, &resp, scratch, sizeof(scratch));
+    assert(resp.status_code == 200);
+    assert(svc.state == DXB_GD_SVC_NEED_SIGNIN);
+    assert(strstr((const char *)resp.body_ptr, "\"state\":\"need_signin\"") != NULL);
+
+    /* 2. POST /api/v1/gdrive/signin -> pending + user_code */
+    const char *signin_req = "POST /api/v1/gdrive/signin HTTP/1.1\r\nHost: xbox\r\n\r\n";
+    assert(dxb_http_parse_request(signin_req, strlen(signin_req), &req));
+    dxb_http_route(&hctx, &req, &resp, scratch, sizeof(scratch));
+    assert(resp.status_code == 200);
+    assert(svc.state == DXB_GD_SVC_PENDING);
+    assert(strstr((const char *)resp.body_ptr, "WDJB-MJHT") != NULL);
+
+    /* 3. Poll until authorized + token.json saved */
+    mock.poll_step = 2; /* next poll returns authorized */
+    g_test_clock_ms += 10000u;
+    assert(dxb_gdrive_svc_poll_auth(&svc));
+    assert(svc.state == DXB_GD_SVC_AUTHORIZED);
+    assert(fs.token_len > 0u);
+
+    /* 4. POST /api/v1/gdrive/backup -> 202 Accepted */
+    const char *bak_req =
+        "POST /api/v1/gdrive/backup HTTP/1.1\r\n"
+        "Host: xbox\r\n"
+        "Content-Length: 15\r\n\r\n"
+        "{\"partition\":2}";
+    assert(dxb_http_parse_request(bak_req, strlen(bak_req), &req));
+    dxb_http_route(&hctx, &req, &resp, scratch, sizeof(scratch));
+    assert(resp.status_code == 202);
+    assert(svc.backup_requested && svc.requested_part_index == 2u);
+
+    /* 5. Run sparse LZ4 backup + live MB/s + TV framebuffer progress */
+    mock_part_t mp = { part_img, sizeof(part_img) };
+    assert(dxb_gdrive_svc_run_backup(&svc, 2u, "20261217T171500Z",
+                                     mock_part_read_at, &mp, NULL, NULL));
+    assert(svc.state == DXB_GD_SVC_DONE);
+    assert(svc.backup_blocks_total == 3u);
+    assert(svc.backup_blocks_zero == 1u);
+    assert(svc.backup_blocks_uploaded == 2u);
+    assert(svc.backup_bytes_done == sizeof(part_img));
+    assert(svc.mb_per_sec_x100 > 0u);
+
+    /* 6. GET /api/v1/gdrive/status reflects done + quota + mb_per_sec */
+    const char *st_req = "GET /api/v1/gdrive/status HTTP/1.1\r\nHost: xbox\r\n\r\n";
+    assert(dxb_http_parse_request(st_req, strlen(st_req), &req));
+    dxb_http_route(&hctx, &req, &resp, scratch, sizeof(scratch));
+    assert(resp.status_code == 200);
+    assert(strstr((const char *)resp.body_ptr, "\"state\":\"done\"") != NULL);
+    assert(strstr((const char *)resp.body_ptr, "\"mb_per_sec\":") != NULL);
+    assert(strstr((const char *)resp.body_ptr, "\"blocks_zero\":1") != NULL);
+
+    /* 7. TV progress screen renders cleanly */
+    dxb_fb_t fb;
+    dxb_fb_init(&fb, fb_pixels, 640, 480, 640 * 4);
+    dxb_ui_render_gdrive_progress(&fb, "done", "C",
+                                  svc.backup_bytes_done, svc.backup_bytes_total,
+                                  svc.mb_per_sec_x100,
+                                  svc.backup_blocks_uploaded,
+                                  svc.backup_blocks_deduped,
+                                  svc.backup_blocks_zero);
+    assert(fb_pixels[10 * 640 + 10] == 0xFF107C10u);
+}
+
 int main(void) {
     test_oauth_device_flow_and_token_json();
     test_root_folder_lookup_and_create();
@@ -815,6 +1052,8 @@ int main(void) {
     test_qr_encoder_and_framebuffer();
     test_quota_and_restore_space();
     test_console_layout_and_dedup();
+    test_bearssl_helpers_and_store();
+    test_gdrive_service_http_and_backup_flow();
     printf("PASS: all direct Google Drive & TLS unit tests passed (sizeof(dxb_tls_client_t)=%zu bytes)\n",
            sizeof(dxb_tls_client_t));
     return 0;

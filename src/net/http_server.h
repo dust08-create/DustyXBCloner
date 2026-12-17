@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include "../boot/handoff.h"
+typedef struct dxb_gdrive_service dxb_gdrive_service_t;
 
 #ifdef __cplusplus
 extern "C" {
@@ -24,6 +25,9 @@ typedef struct {
     bool     range_invalid;
     uint64_t range_start;
     uint64_t range_end; /* UINT64_MAX if open-ended (bytes=N-) */
+    size_t   content_length;
+    const char *body;
+    size_t   body_len;
 } dxb_http_request_t;
 
 typedef enum {
@@ -51,6 +55,7 @@ typedef struct {
     const oxos_handoff_block_t *handoff;
     const char                 *ip_str;
     bool                        restore_unlocked;
+    dxb_gdrive_service_t       *gdrive;
 } dxb_http_context_t;
 
 /*

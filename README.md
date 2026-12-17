@@ -1,14 +1,13 @@
 # DustyXBCloner
 
-Standalone Original Xbox Drive Backup & Restore `.xbe` powered by an embedded **OXOS** kernel (`64 MB` & `128 MB` consoles, stock/Cerbios/Stellar/EvoX/X2 compatible).
+Standalone Original Xbox Drive Backup & Restore `.xbe` (`64 MB` & `128 MB` consoles, stock/Cerbios/Stellar/EvoX/X2 compatible).
 
-## Key Features (Planned)
-- **Zero-dependency PC / Linux / macOS UX:** Launch `DustyXBCloner.xbe` on the Xbox and open `http://<xbox-ip>:8080` in **any web browser** (no PC software required!) to back up or restore partitions at full 100 Mbps wire speed (`~11 MB/s`).
-- **Direct Google Drive Backup & Restore:** Sign in via Google OAuth 2.0 Device Flow (`google.com/device` + QR code, `drive.file` scope) with TLS 1.3 (`mbedTLS 3.6 LTS`, `ChaCha20-Poly1305`) and resumable 256 MiB `.oxc` volumes.
-- **Controller-only SMB2/3 option:** Optional `libsmb2` client for pushing/pulling directly to Windows shares, Linux Samba, or home NAS.
-- **Safe & 64 MB friendly:** Runs 100% from RAM (~26.4 MB active footprint) after switching to embedded OXOS + adopting the host kernel's partition table, with LZ4 + sparse zero-skipping and pre-write SHA-256 verification.
+## Key Features
+- **Zero-dependency PC / Linux / macOS UX:** Launch `DustyXBCloner.xbe` on the Xbox and open `http://dustyxbcloner.local/` (or `http://<xbox-ip>/`) in **any web browser** (no PC software required!) to back up or restore partitions at full 100 Mbps wire speed (`~11 MB/s`).
+- **Direct Google Drive Backup & Restore:** Sign in directly from the Xbox via Google OAuth 2.0 Device Flow (`google.com/device` + on-screen QR code, `drive.file` scope) over static-RAM TLS 1.2 (**BearSSL 0.6**, `ChaCha20-Poly1305` / `AES-128-GCM`) with resumable uploads, per-console checkpoint manifests, and quota/free-space checks.
+- **Safe & 64 MB friendly:** Zero-allocation freestanding C99/C++ core with LBA48 partition table support, LZ4 + sparse zero-skipping, and pre-write SHA-256 verification.
 
-See [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture, 64 MB memory budget, and 4-slice MVP roadmap, and [`docs/OXB_V1_SYNC.md`](docs/OXB_V1_SYNC.md) for the Slice 2 block-hashed incremental sync protocol (64 KiB blocks, SHA-256 segment/block tables, LZ4 + sparse zero-skip; browser UI at `/sync`).
+See [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture and 64 MB memory budget, and [`docs/OXB_V1_SYNC.md`](docs/OXB_V1_SYNC.md) for the block-hashed incremental sync protocol (64 KiB blocks, SHA-256 segment/block tables, LZ4 + sparse zero-skip; browser UI at `/sync`).
 
 ## Building & Testing
 
@@ -26,6 +25,16 @@ Requires an `i686-elf` cross-toolchain (`i686-elf-gcc` and `i686-elf-ld` on `PAT
 ```sh
 go -C tools/build run . -root ../.. -out build/DustyXBCloner.xbe
 ```
+
+## License & Credits
+
+`DustyXBCloner` is licensed under the **GNU General Public License v2.0** (see [`LICENSE`](LICENSE)).
+
+Huge thanks to the open-source projects and authors whose work makes `DustyXBCloner` possible (full license texts and details in [`NOTICE.md`](NOTICE.md)):
+
+- **OXOS** by **Koos du Preez (`kooscode`)** — [github.com/kooscode/oxos](https://github.com/kooscode/oxos) (**GPL-2.0**). `DustyXBCloner` uses OXOS's zero-allocation freestanding Original Xbox MCPX nForce Ethernet (`NVNet`) driver, ARP, IPv4, ICMP, DHCP, DNS, mDNS, and TCP stack in `third_party/oxos_net/`.
+- **BearSSL 0.6** by **Thomas Pornin** — [bearssl.org](https://bearssl.org/) (**MIT License**). Static-RAM TLS 1.2 client (`ChaCha20-Poly1305`, `AES-128-GCM`, X.509 certificate verification) vendored in `third_party/bearssl/`.
+- **XboxDev / Cromwell (`forcedeth`)** & **nxdk (`nvnetdrv`)** — Original Xbox MCPX Ethernet hardware bring-up sequences inherited via OXOS.
 
 ## Support
 

@@ -67,8 +67,13 @@ typedef struct {
     uint8_t              iobuf[DXB_TLS_IOBUF_SIZE * 2u];
 } dxb_tls_client_t;
 
+#ifdef __cplusplus
+static_assert(sizeof(dxb_tls_client_t) <= DXB_TLS_STATIC_BUDGET,
+              "dxb_tls_client_t must stay within 48 KiB static RAM budget");
+#else
 _Static_assert(sizeof(dxb_tls_client_t) <= DXB_TLS_STATIC_BUDGET,
                "dxb_tls_client_t must stay within 48 KiB static RAM budget");
+#endif
 
 void dxb_tls_init(dxb_tls_client_t *cli,
                   const dxb_tls_sock_ops_t *sock,

@@ -26,6 +26,8 @@ const char *dxb_net_ip_str(void);
  * done or timed out. sock_user may be NULL (one shared client socket).
  */
 const dxb_tls_sock_ops_t *dxb_net_tls_sock_ops(void);
+/* Monotonic millisecond clock driven by Xbox ACPI PM timer (0x8008). */
+uint32_t dxb_net_now_ms(void);
 
 #ifdef __cplusplus
 }

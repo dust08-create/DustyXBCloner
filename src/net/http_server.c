@@ -1,4 +1,5 @@
 #include "http_server.h"
+#include "gdrive_service.h"
 #include "web_ui.h"
 #include "web_ui_sync.h"
 #include "../format/oxb_format.h"
@@ -143,23 +144,42 @@ bool dxb_http_parse_request(const char *raw, size_t raw_len, dxb_http_request_t 
         req->query[qlen] = '\0';
     }
 
-    /* Parse optional headers (currently Range:) */
+    /* Parse optional headers (Range:, Content-Length:) and locate body */
     size_t pos = line_end;
+    if (pos < raw_len && raw[pos] == '\r') pos++;
+    if (pos < raw_len && raw[pos] == '\n') pos++;
     while (pos < raw_len) {
-        while (pos < raw_len && (raw[pos] == '\r' || raw[pos] == '\n')) {
-            pos++;
-        }
         size_t hend = pos;
         while (hend < raw_len && raw[hend] != '\r' && raw[hend] != '\n') {
             hend++;
         }
         if (hend == pos) {
+            /* Empty line terminates headers; body follows. */
+            if (pos < raw_len && raw[pos] == '\r') pos++;
+            if (pos < raw_len && raw[pos] == '\n') pos++;
+            if (pos < raw_len) {
+                req->body     = raw + pos;
+                req->body_len = raw_len - pos;
+            }
             break;
         }
         if (ci_starts_with(raw + pos, hend - pos, "range:")) {
             parse_range_header(raw + pos + 6u, hend - pos - 6u, req);
+        } else if (ci_starts_with(raw + pos, hend - pos, "content-length:")) {
+            const char *v = raw + pos + 15u;
+            size_t vlen = hend - pos - 15u;
+            while (vlen > 0u && (*v == ' ' || *v == '\t')) {
+                v++;
+                vlen--;
+            }
+            uint64_t cl = 0u;
+            if (parse_u64_dec(v, vlen, &cl) && cl <= 1048576ULL) {
+                req->content_length = (size_t)cl;
+            }
         }
         pos = hend;
+        if (pos < raw_len && raw[pos] == '\r') pos++;
+        if (pos < raw_len && raw[pos] == '\n') pos++;
     }
 
     return true;
@@ -320,6 +340,92 @@ void dxb_http_route(const dxb_http_context_t *ctx,
         return;
     }
 
+    /* Google Drive POST control endpoints */
+    if (dxb_strcmp(req->method, "POST") == 0 &&
+        dxb_strncmp(req->path, "/api/v1/gdrive/", 15u) == 0) {
+        if (ctx->gdrive == NULL) {
+            static const char unavail[] = "{\"error\":\"gdrive_unavailable\"}";
+            dxb_strbuf_t sb;
+            dxb_sb_init(&sb, scratch_buf, scratch_cap);
+            dxb_sb_puts(&sb, unavail);
+            resp->status_code  = 503;
+            resp->status_text  = "Service Unavailable";
+            resp->content_type = "application/json";
+            resp->body_kind    = DXB_HTTP_BODY_STATIC;
+            resp->body_ptr     = (const uint8_t *)scratch_buf;
+            resp->body_len     = sb.len;
+            return;
+        }
+        if (dxb_strcmp(req->path, "/api/v1/gdrive/oauth") == 0) {
+            bool ok = (req->body != NULL && req->body_len > 0u) &&
+                      dxb_gdrive_svc_set_oauth(ctx->gdrive, req->body, req->body_len);
+            size_t n = dxb_gdrive_svc_status_json(ctx->gdrive, scratch_buf, scratch_cap);
+            resp->status_code  = ok ? 200 : 400;
+            resp->status_text  = ok ? "OK" : "Bad Request";
+            resp->content_type = "application/json";
+            resp->body_kind    = DXB_HTTP_BODY_STATIC;
+            resp->body_ptr     = (const uint8_t *)scratch_buf;
+            resp->body_len     = n;
+            return;
+        }
+        if (dxb_strcmp(req->path, "/api/v1/gdrive/signin") == 0) {
+            bool ok = dxb_gdrive_svc_start_signin(ctx->gdrive);
+            size_t n = dxb_gdrive_svc_status_json(ctx->gdrive, scratch_buf, scratch_cap);
+            resp->status_code  = ok ? 200 : 400;
+            resp->status_text  = ok ? "OK" : "Bad Request";
+            resp->content_type = "application/json";
+            resp->body_kind    = DXB_HTTP_BODY_STATIC;
+            resp->body_ptr     = (const uint8_t *)scratch_buf;
+            resp->body_len     = n;
+            return;
+        }
+        if (dxb_strcmp(req->path, "/api/v1/gdrive/backup") == 0) {
+            uint32_t part_idx = 2u; /* default C: */
+            /* Optional query param ?partition=<idx> */
+            const char *p = req->query;
+            while (p != NULL && *p != '\0') {
+                const char *amp = p;
+                while (*amp != '\0' && *amp != '&') amp++;
+                size_t seg_len = (size_t)(amp - p);
+                if (seg_len > 10u && dxb_strncmp(p, "partition=", 10u) == 0) {
+                    uint64_t parsed = 0u;
+                    if (parse_u64_dec(p + 10u, seg_len - 10u, &parsed) &&
+                        parsed < OXOS_MAX_PARTITIONS) {
+                        part_idx = (uint32_t)parsed;
+                    }
+                    break;
+                }
+                p = (*amp == '&') ? (amp + 1) : amp;
+            }
+            /* Optional JSON body {"partition":N} */
+            if (req->body != NULL && req->body_len > 0u) {
+                for (size_t i = 0u; i + 11u < req->body_len; i++) {
+                    if (dxb_strncmp(req->body + i, "\"partition\"", 11u) == 0) {
+                        size_t j = i + 11u;
+                        while (j < req->body_len && (req->body[j] == ' ' || req->body[j] == ':')) j++;
+                        size_t start = j;
+                        while (j < req->body_len && req->body[j] >= '0' && req->body[j] <= '9') j++;
+                        uint64_t parsed = 0u;
+                        if (j > start && parse_u64_dec(req->body + start, j - start, &parsed) &&
+                            parsed < OXOS_MAX_PARTITIONS) {
+                            part_idx = (uint32_t)parsed;
+                        }
+                        break;
+                    }
+                }
+            }
+            bool ok = dxb_gdrive_svc_request_backup(ctx->gdrive, part_idx);
+            size_t n = dxb_gdrive_svc_status_json(ctx->gdrive, scratch_buf, scratch_cap);
+            resp->status_code  = ok ? 202 : 409;
+            resp->status_text  = ok ? "Accepted" : "Conflict";
+            resp->content_type = "application/json";
+            resp->body_kind    = DXB_HTTP_BODY_STATIC;
+            resp->body_ptr     = (const uint8_t *)scratch_buf;
+            resp->body_len     = n;
+            return;
+        }
+    }
+
     if (dxb_strcmp(req->method, "GET") != 0 && dxb_strcmp(req->method, "HEAD") != 0) {
         static const char msg[] = "{\"error\":\"method_not_allowed\"}";
         dxb_strbuf_t sb;
@@ -421,20 +527,13 @@ void dxb_http_route(const dxb_http_context_t *ctx,
     }
 
     if (dxb_strcmp(req->path, "/api/v1/gdrive/status") == 0) {
-        static const char gd[] =
-            "{\"state\":\"ready_slice3\",\"auth_flow\":\"oauth2_device_flow\","
-            "\"scope\":\"https://www.googleapis.com/auth/drive.file\","
-            "\"tls\":\"mbedTLS 3.6 TLS 1.3 (ChaCha20-Poly1305)\","
-            "\"note\":\"Device Flow & resumable upload wired for Slice 3\"}";
-        dxb_strbuf_t sb;
-        dxb_sb_init(&sb, scratch_buf, scratch_cap);
-        dxb_sb_puts(&sb, gd);
+        size_t n = dxb_gdrive_svc_status_json(ctx->gdrive, scratch_buf, scratch_cap);
         resp->status_code  = 200;
         resp->status_text  = "OK";
         resp->content_type = "application/json";
         resp->body_kind    = DXB_HTTP_BODY_STATIC;
         resp->body_ptr     = (const uint8_t *)scratch_buf;
-        resp->body_len     = sb.len;
+        resp->body_len     = n;
         return;
     }
 

@@ -119,17 +119,17 @@ static void extract_mac_from_handoff(const oxos_handoff_block_t *h, uint8_t mac[
     mac[5] = 0x01u;
 }
 
-static bool has_header_terminator(const char *buf, size_t len) {
+static size_t find_header_end(const char *buf, size_t len) {
     if (len < 4u) {
-        return false;
+        return 0u;
     }
     for (size_t i = 0; i + 3u < len; i++) {
         if (buf[i] == '\r' && buf[i + 1u] == '\n' &&
             buf[i + 2u] == '\r' && buf[i + 3u] == '\n') {
-            return true;
+            return i + 4u;
         }
     }
-    return false;
+    return 0u;
 }
 
 static void reset_conn(HttpConn *c) {
@@ -166,7 +166,17 @@ static void pump_conn(HttpConn *c) {
             c->req_buf[c->req_len] = '\0';
         }
 
-        if (has_header_terminator(c->req_buf, c->req_len) ||
+        size_t hdr_end = find_header_end(c->req_buf, c->req_len);
+        bool req_ready = false;
+        if (hdr_end > 0u) {
+            dxb_http_request_t probe;
+            if (!dxb_http_parse_request(c->req_buf, c->req_len, &probe) ||
+                probe.content_length == 0u ||
+                (c->req_len - hdr_end) >= probe.content_length) {
+                req_ready = true;
+            }
+        }
+        if (req_ready ||
             c->req_len + 1u >= REQ_HEAD_CAP ||
             oxos::network::TcpPeerClosed(c->tcp_id)) {
             dxb_http_request_t req;
@@ -340,6 +350,7 @@ static int sock_send(void *user, const uint8_t *buf, size_t len) {
     uint32_t last = pm_milliseconds();
     while (sent < len) {
         if (!oxos::network::IsTcpConnected(s->id)) {
+            dxb_log_line("net: send closed");
             return -1;
         }
         uint32_t n = oxos::network::SendTcp(s->id, buf + sent, (uint32_t)(len - sent));
@@ -347,6 +358,7 @@ static int sock_send(void *user, const uint8_t *buf, size_t len) {
             sent += n;
             last = pm_milliseconds();
         } else if (pm_milliseconds() - last >= SOCK_IO_MS) {
+            dxb_log_line("net: send timeout");
             return -1;
         }
         oxos::network::PollNetwork();
@@ -368,9 +380,11 @@ static int sock_recv(void *user, uint8_t *buf, size_t len) {
             return (int)n;
         }
         if (oxos::network::TcpPeerClosed(s->id)) {
+            dxb_log_line(oxos::network::IsTcpOpen(s->id) ? "net: recv eof" : "net: recv rst");
             return oxos::network::IsTcpOpen(s->id) ? 0 : -1;
         }
         if (pm_milliseconds() - start >= SOCK_IO_MS) {
+            dxb_log_line("net: recv timeout");
             return -1;
         }
         oxos::network::PollNetwork();
@@ -398,6 +412,10 @@ extern "C" {
 
 const dxb_tls_sock_ops_t *dxb_net_tls_sock_ops(void) {
     return &g_sock_ops;
+}
+
+uint32_t dxb_net_now_ms(void) {
+    return pm_milliseconds();
 }
 
 

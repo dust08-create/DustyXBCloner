@@ -131,6 +131,7 @@ static void test_http_routing(void) {
     populate_mock_handoff(&h);
 
     dxb_http_context_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
     ctx.handoff          = &h;
     ctx.ip_str           = "192.168.1.42";
     ctx.restore_unlocked = false;

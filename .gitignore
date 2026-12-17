@@ -17,3 +17,9 @@ Thumbs.db
 eeprom*.bin
 *.oxc
 *.oxb
+
+# Local OAuth credentials (never commit)
+oauth.local.json
+client_secret_*.json
+oauth.json
+token.json

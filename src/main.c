@@ -3,6 +3,8 @@
 #include "ui/fb_ui.h"
 #include "net/http_server.h"
 #include "net/net_iface.h"
+#include "net/gdrive_service.h"
+#include "storage/part_reader.h"
 #include "util/dev_log.h"
 #include "util/mem.h"
 
@@ -16,6 +18,8 @@
 static oxos_handoff_block_t g_handoff;
 static dxb_fb_t             g_fb;
 static dxb_http_context_t   g_http_ctx;
+static dxb_gdrive_service_t g_gdrive_svc;
+static bool                 g_fb_ok = false;
 
 /* --- Polled SMC Front-Panel LED Breadcrumbs (SMBus host @ 0xC000) --- */
 static inline uint8_t io_in8(uint16_t port) {
@@ -158,6 +162,52 @@ static bool dxb_display_init(void) {
     return true;
 }
 
+
+static bool gdrive_part_read_cb(void *user, uint64_t offset_bytes, uint8_t *dst, uint32_t len) {
+    dxb_part_reader_t *r = (dxb_part_reader_t *)user;
+    size_t done = 0u;
+    while (done < len) {
+        size_t got = dxb_part_reader_read(r, offset_bytes + done, dst + done, len - done);
+        if (got == 0u) {
+            return false;
+        }
+        done += got;
+    }
+    return true;
+}
+
+static void gdrive_render_active_screen(void) {
+    if (!g_fb_ok) {
+        return;
+    }
+    if (g_gdrive_svc.state == DXB_GD_SVC_PENDING &&
+        g_gdrive_svc.client.oauth.user_code[0] != '\0') {
+        (void)dxb_ui_render_gdrive_auth(&g_fb,
+                                        g_gdrive_svc.client.oauth.user_code,
+                                        g_gdrive_svc.client.oauth.verification_url);
+    } else if (g_gdrive_svc.state == DXB_GD_SVC_BACKING_UP ||
+               g_gdrive_svc.state == DXB_GD_SVC_DONE) {
+        dxb_ui_render_gdrive_progress(&g_fb,
+                                      dxb_gdrive_svc_state_name(g_gdrive_svc.state),
+                                      g_gdrive_svc.active_partition_label,
+                                      g_gdrive_svc.backup_bytes_done,
+                                      g_gdrive_svc.backup_bytes_total,
+                                      g_gdrive_svc.mb_per_sec_x100,
+                                      g_gdrive_svc.backup_blocks_uploaded,
+                                      g_gdrive_svc.backup_blocks_deduped,
+                                      g_gdrive_svc.backup_blocks_zero);
+    } else {
+        dxb_ui_render_status(&g_fb, &g_handoff, dxb_net_status_str(), dxb_net_ip_str());
+    }
+}
+
+static void gdrive_progress_cb(const dxb_gdrive_service_t *svc, void *user) {
+    (void)svc;
+    (void)user;
+    gdrive_render_active_screen();
+    (void)dxb_net_poll();
+}
+
 void dxb_main(void) {
     dxb_log_reset();
 #if defined(CLONER_DEV) && CLONER_DEV
@@ -171,6 +221,7 @@ void dxb_main(void) {
 
     /* Bring up our own 640x480x32bpp framebuffer & unblank the TV encoder immediately */
     bool fb_ok = dxb_display_init();
+    g_fb_ok = fb_ok;
     if (fb_ok) {
         dxb_fb_clear(&g_fb, 0xFF0E141Bu);
         dxb_fb_rect(&g_fb, 0, 0, g_fb.width, 48, 0xFF107C10u);
@@ -191,10 +242,18 @@ void dxb_main(void) {
     /* Breadcrumb 3: Solid GREEN LED — host probe complete */
     dxb_led_set(0x0Fu);
 
-    /* Initialize HTTP/1.1 context + live OXOS MCPX NVNet / DHCP / mDNS / TCP :8080 stack */
+    /* Initialize Google Drive service (BearSSL TLS 1.2 + launch-dir oauth.json/token.json) */
+    dxb_gdrive_svc_init(&g_gdrive_svc, &g_handoff,
+                        dxb_net_tls_sock_ops(), NULL,
+                        NULL, NULL,
+                        NULL, NULL,
+                        dxb_net_now_ms);
+
+    /* Initialize HTTP/1.1 context + live OXOS MCPX NVNet / DHCP / mDNS / TCP :80 stack */
     g_http_ctx.handoff          = &g_handoff;
     g_http_ctx.ip_str           = dxb_net_ip_str();
     g_http_ctx.restore_unlocked = false;
+    g_http_ctx.gdrive           = &g_gdrive_svc;
     dxb_net_init(&g_http_ctx);
 
     if (fb_ok) {
@@ -205,7 +264,8 @@ void dxb_main(void) {
     /* Main non-blocking NVNet + HTTP/1.1 service loop */
     bool ip_led_set = false;
     for (;;) {
-        if (dxb_net_poll()) {
+        bool net_changed = dxb_net_poll();
+        if (net_changed) {
             const char *ip = dxb_net_ip_str();
             g_http_ctx.ip_str = ip;
             if (!ip_led_set && dxb_strcmp(ip, "0.0.0.0") != 0) {
@@ -213,9 +273,26 @@ void dxb_main(void) {
                 dxb_led_set(0x0Au);
                 ip_led_set = true;
             }
-            if (fb_ok) {
-                dxb_ui_render_status(&g_fb, &g_handoff, dxb_net_status_str(), ip);
+        }
+        (void)dxb_gdrive_svc_poll_auth(&g_gdrive_svc);
+        if (g_gdrive_svc.backup_requested) {
+            dxb_part_reader_t pr;
+            if (dxb_part_reader_open(&pr, g_gdrive_svc.requested_part_index)) {
+                (void)dxb_gdrive_svc_run_backup(&g_gdrive_svc,
+                                                g_gdrive_svc.requested_part_index,
+                                                "live-checkpoint",
+                                                gdrive_part_read_cb, &pr,
+                                                gdrive_progress_cb, NULL);
+                dxb_part_reader_close(&pr);
+            } else {
+                g_gdrive_svc.backup_requested = false;
+                g_gdrive_svc.state = DXB_GD_SVC_ERROR;
+                g_gdrive_svc.ui_dirty = true;
             }
+        }
+        if (net_changed || g_gdrive_svc.ui_dirty) {
+            g_gdrive_svc.ui_dirty = false;
+            gdrive_render_active_screen();
         }
         if (dxb_kernel_thunks.KeStallExecutionProcessor != NULL) {
             dxb_kernel_thunks.KeStallExecutionProcessor(250u);

@@ -178,6 +178,94 @@ bool dxb_ui_render_gdrive_auth(dxb_fb_t *fb, const char *user_code,
     return true;
 }
 
+void dxb_ui_render_gdrive_progress(dxb_fb_t *fb,
+                                   const char *state_label,
+                                   const char *part_label,
+                                   uint64_t bytes_done,
+                                   uint64_t bytes_total,
+                                   uint32_t mb_per_sec_x100,
+                                   uint64_t blocks_uploaded,
+                                   uint64_t blocks_deduped,
+                                   uint64_t blocks_zero) {
+    if (fb == NULL || fb->pixels == NULL) {
+        return;
+    }
+    char line[128];
+    dxb_strbuf_t sb;
+
+    dxb_fb_clear(fb, COL_BG);
+    dxb_fb_rect(fb, 0, 0, fb->width, 48, COL_HEADER);
+    dxb_fb_draw_text(fb, 20, 16, "Google Drive Backup", COL_TEXT, COL_HEADER, 2);
+
+    dxb_fb_rect(fb, 20, 72, fb->width - 40, 220, COL_PANEL);
+
+    dxb_sb_init(&sb, line, sizeof(line));
+    dxb_sb_puts(&sb, "Status: ");
+    dxb_sb_puts(&sb, state_label != NULL ? state_label : "BACKING UP");
+    dxb_sb_puts(&sb, "   Partition: ");
+    dxb_sb_puts(&sb, part_label != NULL ? part_label : "?");
+    dxb_fb_draw_text(fb, 36, 92, line, COL_OK, COL_PANEL, 2);
+
+    uint32_t pct = 0u;
+    if (bytes_total > 0u) {
+        if (bytes_done >= bytes_total) {
+            pct = 100u;
+        } else {
+            uint64_t d = bytes_done;
+            uint64_t t = bytes_total;
+            while (t > 0x00FFFFFFULL) {
+                d >>= 1;
+                t >>= 1;
+            }
+            if (t > 0u) {
+                pct = ((uint32_t)d * 100u) / (uint32_t)t;
+            }
+        }
+    }
+
+    /* Progress bar */
+    uint32_t bar_x = 36u;
+    uint32_t bar_y = 136u;
+    uint32_t bar_w = fb->width > 72u ? fb->width - 72u : 200u;
+    uint32_t bar_h = 28u;
+    dxb_fb_rect(fb, bar_x, bar_y, bar_w, bar_h, COL_BG);
+    uint32_t fill_w = (bar_w * pct) / 100u;
+    if (fill_w > 0u) {
+        dxb_fb_rect(fb, bar_x, bar_y, fill_w, bar_h, COL_OK);
+    }
+
+    /* Throughput readout in MB/s */
+    uint32_t whole = mb_per_sec_x100 / 100u;
+    uint32_t frac  = mb_per_sec_x100 % 100u;
+    dxb_sb_init(&sb, line, sizeof(line));
+    dxb_sb_puts(&sb, "Speed: ");
+    dxb_sb_put_u64(&sb, whole);
+    dxb_sb_putc(&sb, '.');
+    dxb_sb_putc(&sb, (char)('0' + (frac / 10u)));
+    dxb_sb_putc(&sb, (char)('0' + (frac % 10u)));
+    dxb_sb_puts(&sb, " MB/s   Progress: ");
+    dxb_sb_put_u64(&sb, pct);
+    dxb_sb_putc(&sb, '%');
+    dxb_fb_draw_text(fb, 36, 182, line, COL_TEXT, COL_PANEL, 2);
+
+    dxb_sb_init(&sb, line, sizeof(line));
+    dxb_sb_puts(&sb, "Transferred: ");
+    dxb_sb_put_u64(&sb, bytes_done >> 20);
+    dxb_sb_puts(&sb, " / ");
+    dxb_sb_put_u64(&sb, bytes_total >> 20);
+    dxb_sb_puts(&sb, " MiB");
+    dxb_fb_draw_text(fb, 36, 218, line, COL_MUTED, COL_PANEL, 1);
+
+    dxb_sb_init(&sb, line, sizeof(line));
+    dxb_sb_puts(&sb, "Blocks  Uploaded: ");
+    dxb_sb_put_u64(&sb, blocks_uploaded);
+    dxb_sb_puts(&sb, "  Deduped: ");
+    dxb_sb_put_u64(&sb, blocks_deduped);
+    dxb_sb_puts(&sb, "  Zero: ");
+    dxb_sb_put_u64(&sb, blocks_zero);
+    dxb_fb_draw_text(fb, 36, 240, line, COL_MUTED, COL_PANEL, 1);
+}
+
 void dxb_ui_render_status(dxb_fb_t *fb,
                           const oxos_handoff_block_t *handoff,
                           const char *net_status,
@@ -229,7 +317,7 @@ void dxb_ui_render_status(dxb_fb_t *fb,
     dxb_fb_draw_text(fb, 32, 130, line, COL_TEXT, COL_PANEL, 1);
 
     dxb_fb_draw_text(fb, 32, 148,
-                     "mDNS: http://dustyxbcloner.local/   (GDrive Device Flow: Slice 3)",
+                     "mDNS: http://dustyxbcloner.local/   (GDrive: BearSSL TLS 1.2)",
                      COL_MUTED, COL_PANEL, 1);
 
     /* Partition Table Panel */

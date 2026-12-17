@@ -1575,8 +1575,64 @@ dxb_gdrive_err_t dxb_gdrive_list_children(dxb_gdrive_client_t *gd,
 
 /* --- Default HTTP/1.1 over dxb_tls_client_t adapter (zero malloc) --- */
 
-static void parse_http_headers(const char *hdr, size_t hdr_len, dxb_https_resp_t *resp) {
+static void decode_chunked_inplace(uint8_t *buf, size_t *len_io) {
+    size_t len = *len_io;
+    size_t r = 0u, w = 0u;
+    while (r < len) {
+        size_t chunk_sz = 0u;
+        bool any = false;
+        while (r < len) {
+            uint8_t c = buf[r];
+            if (c >= '0' && c <= '9') {
+                chunk_sz = (chunk_sz << 4u) | (size_t)(c - '0');
+                any = true;
+                r++;
+            } else if (c >= 'a' && c <= 'f') {
+                chunk_sz = (chunk_sz << 4u) | (size_t)(c - 'a' + 10);
+                any = true;
+                r++;
+            } else if (c >= 'A' && c <= 'F') {
+                chunk_sz = (chunk_sz << 4u) | (size_t)(c - 'A' + 10);
+                any = true;
+                r++;
+            } else {
+                break;
+            }
+        }
+        if (!any) {
+            break;
+        }
+        while (r < len && buf[r] != '\n') {
+            r++;
+        }
+        if (r < len && buf[r] == '\n') {
+            r++;
+        }
+        if (chunk_sz == 0u) {
+            break;
+        }
+        if (chunk_sz > len - r) {
+            chunk_sz = len - r;
+        }
+        for (size_t i = 0u; i < chunk_sz; i++) {
+            buf[w++] = buf[r++];
+        }
+        if (r < len && buf[r] == '\r') {
+            r++;
+        }
+        if (r < len && buf[r] == '\n') {
+            r++;
+        }
+    }
+    *len_io = w;
+}
+
+static void parse_http_headers(const char *hdr, size_t hdr_len, dxb_https_resp_t *resp,
+                               bool *has_content_len, size_t *content_len, bool *is_chunked) {
     /* Status line: "HTTP/1.1 200 OK\r\n" */
+    *has_content_len = false;
+    *content_len     = 0u;
+    *is_chunked      = false;
     size_t i = 0u;
     while (i < hdr_len && hdr[i] != ' ') {
         i++;
@@ -1633,6 +1689,29 @@ static void parse_http_headers(const char *hdr, size_t hdr_len, dxb_https_resp_t
                 resp->range_hdr[k] = line[v + k];
             }
             resp->range_hdr[n] = '\0';
+        } else if (line_len > 15u && gd_strncaseeq(line, "content-length:", 15u)) {
+            size_t v = 15u;
+            while (v < line_len && line[v] == ' ') {
+                v++;
+            }
+            size_t cl = 0u;
+            bool any = false;
+            while (v < line_len && line[v] >= '0' && line[v] <= '9') {
+                cl = cl * 10u + (size_t)(line[v] - '0');
+                any = true;
+                v++;
+            }
+            if (any) {
+                *has_content_len = true;
+                *content_len     = cl;
+            }
+        } else if (line_len > 18u && gd_strncaseeq(line, "transfer-encoding:", 18u)) {
+            for (size_t v = 18u; v + 7u <= line_len; v++) {
+                if (gd_strncaseeq(line + v, "chunked", 7u)) {
+                    *is_chunked = true;
+                    break;
+                }
+            }
         }
     }
 }
@@ -1694,12 +1773,18 @@ int dxb_https_over_tls_request(void *tls_client_ptr,
     char rhdr[2048];
     size_t rlen = 0u;
     bool hdr_done = false;
+    bool has_content_len = false;
+    size_t content_len = 0u;
+    bool is_chunked = false;
     resp->body_len = 0u;
 
     for (;;) {
         uint8_t tmp[512];
         int n = dxb_tls_read(cli, tmp, sizeof(tmp));
         if (n < 0) {
+            if (hdr_done) {
+                break; /* peer closed TCP after sending response without TLS close_notify */
+            }
             dxb_tls_close(cli);
             return -1;
         }
@@ -1714,7 +1799,7 @@ int dxb_https_over_tls_request(void *tls_client_ptr,
                     rhdr[rlen - 4u] == '\r' && rhdr[rlen - 3u] == '\n' &&
                     rhdr[rlen - 2u] == '\r' && rhdr[rlen - 1u] == '\n') {
                     hdr_done = true;
-                    parse_http_headers(rhdr, rlen, resp);
+                    parse_http_headers(rhdr, rlen, resp, &has_content_len, &content_len, &is_chunked);
                     break;
                 }
             }
@@ -1723,7 +1808,14 @@ int dxb_https_over_tls_request(void *tls_client_ptr,
             while (off < (size_t)n && resp->body_len < resp->body_cap) {
                 resp->body[resp->body_len++] = tmp[off++];
             }
+            if (has_content_len && resp->body_len >= content_len) {
+                break;
+            }
         }
+    }
+
+    if (hdr_done && is_chunked && resp->body != NULL && resp->body_len > 0u) {
+        decode_chunked_inplace(resp->body, &resp->body_len);
     }
 
     dxb_tls_close(cli);
